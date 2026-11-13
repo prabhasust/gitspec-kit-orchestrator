@@ -1,0 +1,80 @@
+# The single source of truth the driver reads (tools/sdd.py).
+#
+# Methodology
+#   1. Constitution (once):   project -> /speckit.constitution + docs/roadmap.md   `sdd constitution`
+#   2. Feature phase (each):  specify, clarify, plan, checklist, tasks, analyze,
+#                             implement, converge                                  `sdd start`
+#   3. Replanning (each):     revise constitution, update roadmap                  automatic after `sdd merge`
+#   4. Repeat 2 and 3 for every feature, phase by phase (the roadmap's order).
+#
+# Replace the samples below with your 72 features. Keep ids stable.
+# - File order sets the Spec Kit feature number (1st entry -> 001-..., 2nd -> 002-...).
+# - A feature starts only when: the constitution is closed, every feature in an
+#   EARLIER phase is closed, and everything in its `depends_on` is closed.
+#   "Closed" = merged AND its replanning step finished.
+# - `risk` picks the gate policy. constitution, spec and pr gates are ALWAYS manual.
+
+project:                    # step 1 input: what /speckit.constitution is asked to write
+  mission: |
+    Why this project exists, who it serves, and what success looks like.
+  tech_stack: |
+    Languages, frameworks, datastore, hosting, test tooling. Written for the engineering team.
+  standards: |
+    Coding standards, best practices, architecture rules and coding style that every
+    feature must follow (layering, error handling, testing expectations, naming, etc.).
+
+phases:                     # the roadmap: an ordered sequence of phases
+  - { id: P1, name: Foundations, goal: "Identity and audit: everything else builds on these." }
+  - { id: P2, name: Experience,  goal: "User-facing and admin features on top of the foundations." }
+
+defaults:
+  integration: auto         # auto = the agent this project was initialised with
+  # base_branch: main       # default: whatever branch the main checkout is on
+  replan: true              # run step 3 after each merge (false = close features at merge)
+  test_cmd: ""              # e.g. "npm test" or "pytest -q"; blank = skip verification
+  gate_policy:              # gates a human must approve, per risk tier
+    low:    [spec, pr]      # plan/tasks auto-approve when automated checks are clean
+    medium: [spec, plan, pr]
+    high:   [spec, plan, tasks, pr]
+
+features:
+  # Fields: id, title, phase, risk, depends_on, description (WHAT, not how),
+  #         out_of_scope, tech_approach (HOW, fed to /speckit.plan), clarify_focus
+  - id: F-001
+    title: User authentication
+    phase: P1
+    risk: high
+    depends_on: []
+    description: |
+      Users sign in with email and password and receive a session. Includes
+      sign-out, password reset by email, and lockout after repeated failures.
+    out_of_scope: Social login, SSO, multi-factor authentication.
+    tech_approach: Server-side sessions; argon2id password hashing; email via the existing mail service.
+    clarify_focus: security
+
+  - id: F-003
+    title: Audit log
+    phase: P1
+    risk: low
+    depends_on: []
+    description: |
+      Record who did what and when for security-relevant actions, and let an
+      admin browse and filter the log.
+    out_of_scope: Exporting logs to external systems.
+
+  - id: F-002
+    title: User profile
+    phase: P2
+    risk: medium
+    depends_on: [F-001]
+    description: |
+      A signed-in user can view and edit their display name, avatar and
+      notification preferences.
+
+  - id: F-004
+    title: Admin dashboard
+    phase: P2
+    risk: medium
+    depends_on: [F-002, F-003]
+    description: |
+      Admin landing page summarising active users and recent audit events.

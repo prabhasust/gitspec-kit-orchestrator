@@ -1,0 +1,920 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyyaml>=6"]
+# ///
+"""sdd: batch driver for Spec Kit workflows with file-based human approval gates.
+
+Methodology implemented
+  1. Constitution (once)    `sdd constitution`  -> workflows/sdd-constitution.yml  (id C-0)
+  2. Feature phase (each)   `sdd start`         -> workflows/sdd-feature.yml       (id F-001 ...)
+  3. Replanning (each)      automatic on merge  -> workflows/sdd-replan.yml        (id R-F-001 ...)
+  4. Repeat 2 and 3 for every feature, phase by phase (roadmap order).
+
+Division of labour
+  * Spec Kit's workflow engine (`specify workflow run/resume`) runs the stages of ONE run.
+  * This script schedules features, isolates each in a git worktree, holds the approval
+    queue, routes rejections through a revise run, merges, and triggers replanning.
+
+Approval model
+  Gates in the workflows are shell steps calling `sdd gate`. With no decision on file the step
+  exits 10, the run stops as "failed at gate-<name>", and `specify workflow resume` later
+  re-executes exactly that step. A decision is a JSON file in .sdd/approvals/<id>/<gate>.json,
+  so any channel (this CLI, a CI job on a PR review, a chat bot) can approve by writing one.
+
+`gate`, `finish` and `open-tasks` use only the standard library (they run inside the
+workflows under plain python3). Every other command needs PyYAML: run via `uv run`.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(os.environ.get("SDD_HOME") or Path(__file__).resolve().parent.parent).resolve()
+SDD = ROOT / ".sdd"
+MANIFEST = Path(os.environ.get("SDD_MANIFEST") or ROOT / "features.yml")
+GATES = ("constitution", "spec", "plan", "tasks", "pr", "replan")
+ALWAYS_MANUAL = {"constitution", "spec", "pr"}  # never auto-approved, whatever the risk tier
+EXIT_PENDING, EXIT_REJECTED = 10, 11
+CONST_ID = "C-0"
+CONSTITUTION = ".specify/memory/constitution.md"
+ROADMAP = "docs/roadmap.md"
+
+_lock = threading.Lock()
+_CTX: dict = {"feats": {}, "phases": [], "defaults": {}, "project": {}}
+
+
+# --------------------------------------------------------------------------- utils
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def die(msg: str, code: int = 1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def jread(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def jwrite(path, data) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def audit(event: str, fid: str, **kw) -> None:
+    SDD.mkdir(exist_ok=True)
+    with _lock, open(SDD / "audit.jsonl", "a") as f:
+        f.write(json.dumps({"at": now(), "event": event, "feature": fid, **kw}) + "\n")
+
+
+def git(*args, cwd=ROOT, check=True) -> str:
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode:
+        raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
+    return p.stdout.strip()
+
+
+def run_logged(cmd, cwd, env, log: Path) -> int:
+    """Run with stdin closed (no TTY prompts anywhere) and append output to a log."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as lf:
+        lf.write(f"\n$ {' '.join(map(str, cmd))}   [{now()}]\n".encode())
+        lf.flush()
+        return subprocess.run(
+            cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT
+        ).returncode
+
+
+def is_pseudo(fid: str) -> bool:
+    """C-0 (constitution) and R-<feature> (replanning) are runs, not backlog features."""
+    return fid == CONST_ID or fid.startswith("R-")
+
+
+# --------------------------------------------------------------------------- manifest
+def slugify(title: str, words: int = 4) -> str:
+    return "-".join(re.findall(r"[a-z0-9]+", title.lower())[:words]) or "feature"
+
+
+def load_manifest():
+    try:
+        import yaml
+    except ImportError:
+        die("PyYAML is required for this command. Run it with: uv run tools/sdd.py ...")
+    data = yaml.safe_load(MANIFEST.read_text()) or {}
+    defaults = data.get("defaults") or {}
+    phases = data.get("phases") or [{"id": "P1", "name": "All features", "goal": ""}]
+    phase_ids = [p["id"] for p in phases]
+    feats: dict[str, dict] = {}
+    for n, raw in enumerate(data.get("features") or [], 1):
+        f = dict(raw)
+        f.setdefault("depends_on", [])
+        f.setdefault("risk", "medium")
+        f.setdefault("phase", phase_ids[0])
+        f["number"], f["slug"] = n, slugify(f["title"])
+        if f["id"] in feats:
+            die(f"duplicate feature id {f['id']}")
+        if is_pseudo(f["id"]):
+            die(f"feature id {f['id']} is reserved (C-0 and R-* are used for constitution/replanning)")
+        feats[f["id"]] = f
+    errs = []
+    for f in feats.values():
+        if f["phase"] not in phase_ids:
+            errs.append(f"{f['id']} is in unknown phase {f['phase']}")
+        if f["risk"] not in (defaults.get("gate_policy") or {}):
+            errs.append(f"{f['id']} has risk '{f['risk']}' with no gate_policy entry")
+        for d in f["depends_on"]:
+            if d not in feats:
+                errs.append(f"{f['id']} depends on unknown {d}")
+            elif f["phase"] in phase_ids and feats[d]["phase"] in phase_ids and \
+                    phase_ids.index(feats[d]["phase"]) > phase_ids.index(f["phase"]):
+                errs.append(f"{f['id']} (phase {f['phase']}) depends on {d} from the LATER phase {feats[d]['phase']}")
+    if not errs and sum(len(w) for w in waves(feats)) != len(feats):
+        errs.append("dependency cycle detected")
+    if errs:
+        die("manifest errors:\n  " + "\n  ".join(errs))
+    _CTX.update(feats=feats, phases=phases, defaults=defaults, project=data.get("project") or {})
+    return defaults, feats
+
+
+def waves(feats: dict) -> list[list[str]]:
+    """Kahn's algorithm: each wave only depends on earlier waves."""
+    left = {k: set(v["depends_on"]) for k, v in feats.items()}
+    out = []
+    while left:
+        ready = sorted(k for k, d in left.items() if not d)
+        if not ready:
+            break
+        out.append(ready)
+        for k in ready:
+            del left[k]
+        for d in left.values():
+            d.difference_update(ready)
+    return out
+
+
+def manual_gates(f: dict, defaults: dict) -> set[str]:
+    return set((defaults.get("gate_policy") or {}).get(f["risk"], [])) | ALWAYS_MANUAL
+
+
+def fdef(fid: str) -> dict:
+    return _CTX["feats"].get(fid) or {"depends_on": [], "title": load_state(fid).get("title", fid)}
+
+
+def base_branch() -> str:
+    return _CTX["defaults"].get("base_branch") or git("rev-parse", "--abbrev-ref", "HEAD")
+
+
+# --------------------------------------------------------------------------- state
+def state_path(fid):
+    return SDD / "state" / f"{fid}.json"
+
+
+def load_state(fid) -> dict:
+    return jread(state_path(fid), {}) or {}
+
+
+def save_state(fid, s) -> None:
+    with _lock:
+        jwrite(state_path(fid), s)
+
+
+def newest_run_id(wt: Path) -> str | None:
+    runs = wt / ".specify" / "workflows" / "runs"
+    dirs = [d for d in runs.glob("*") if (d / "state.json").exists()] if runs.exists() else []
+    return max(dirs, key=lambda d: d.stat().st_mtime).name if dirs else None
+
+
+def run_state(fid) -> dict | None:
+    s = load_state(fid)
+    if not s.get("run_id"):
+        return None
+    return jread(Path(s["worktree"]) / ".specify/workflows/runs" / s["run_id"] / "state.json")
+
+
+def decision(fid, gate) -> dict | None:
+    return jread(SDD / "approvals" / fid / f"{gate}.json")
+
+
+def unmet_before_start(f: dict) -> list[str]:
+    """What still blocks a not-yet-started feature: constitution, earlier phases, dependencies."""
+    unmet = []
+    if not load_state(CONST_ID).get("closed"):
+        unmet.append("constitution")
+    ids = [p["id"] for p in _CTX["phases"]]
+    mine = ids.index(f["phase"]) if f.get("phase") in ids else 0
+    for pid in ids[:mine]:
+        if any(g["phase"] == pid and not load_state(g["id"]).get("closed") for g in _CTX["feats"].values()):
+            unmet.append(pid)
+    unmet += [d for d in f["depends_on"] if not load_state(d).get("closed")]
+    return unmet
+
+
+def status_of(fid, f) -> tuple[str, str]:
+    """(status, detail). blocked ready awaiting approved rejected failed running done replanning closed."""
+    s = load_state(fid)
+    if s.get("closed"):
+        return "closed", ""
+    if s.get("merged") and not is_pseudo(fid):
+        r = f"R-{fid}"
+        return ("replanning", " ".join(status_of(r, fdef(r))).strip()) if load_state(r) else ("replanning", "starting")
+    if not s.get("run_id") and s.get("worktree") and Path(s["worktree"]).exists():
+        s["run_id"] = newest_run_id(Path(s["worktree"]))  # recover if the driver died mid-start
+        if s["run_id"]:
+            save_state(fid, s)
+    if not s.get("run_id"):
+        unmet = unmet_before_start(f)
+        return ("blocked", "needs " + ",".join(unmet)) if unmet else ("ready", "")
+    rs = run_state(fid)
+    if rs is None:
+        return "failed", "run state missing"
+    st, step = rs.get("status"), rs.get("current_step_id") or ""
+    if st == "completed":
+        return "done", "ready to merge" if not is_pseudo(fid) else "closing"
+    if st in ("failed", "paused", "aborted"):
+        if step.startswith("gate-"):
+            g = step[5:]
+            d = decision(fid, g)
+            if d and d.get("decision") == "approved":
+                return "approved", g
+            if d and d.get("decision") == "rejected":
+                return "rejected", g
+            return "awaiting", g
+        return "failed", step
+    return "running", step
+
+
+def agent_env() -> dict:
+    env = {}
+    p = ROOT / "agent.env"
+    if p.exists():
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    return env
+
+
+def child_env(fid, s) -> dict:
+    env = {**os.environ, **agent_env()}
+    env.update(SDD_HOME=str(ROOT), SDD_BASE_REF=s.get("base_ref", ""), SDD_FEATURE_ID=fid)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+# --------------------------------------------------------------------------- review packs
+MARK = re.compile(r"\[NEEDS CLARIFICATION", re.I)
+PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9_]{5,}\]")  # unfilled constitution template tokens
+ARTIFACTS = {
+    "spec": ["spec.md", "clarifications-pending.md", "checklists/requirements.md"],
+    "plan": ["plan.md", "research.md", "data-model.md", "quickstart.md", "contracts", "checklists"],
+    "tasks": ["tasks.md", "analysis.md"],
+    "pr": ["tasks.md", "implementation-notes.md"],
+}
+
+
+def read(p: Path | None) -> str:
+    return p.read_text(errors="replace") if p and p.is_file() else ""
+
+
+def feature_dir(wt: Path, number=None) -> Path | None:
+    """Resolve the feature directory the way Spec Kit does: .specify/feature.json first
+    (written by create-new-feature.sh), then the --number prefix we assigned."""
+    fj = jread(wt / ".specify" / "feature.json", {}) or {}
+    if fj.get("feature_directory"):
+        p = wt / fj["feature_directory"]
+        if p.is_dir():
+            return p
+    if number is not None:
+        m = sorted((wt / "specs").glob(f"{int(number):03d}-*"))
+        if m:
+            return m[0]
+    return None
+
+
+def task_counts(text: str) -> tuple[int, int]:
+    items = re.findall(r"^\s*[-*]\s*\[([ xX])\]\s*T\d+", text, re.M)
+    return sum(1 for i in items if i.strip()), len(items)
+
+
+def critical_count(text: str) -> int:
+    m = re.search(r"critical issues? count\W+(\d+)", text, re.I)
+    if m:
+        return int(m.group(1))
+    return len(re.findall(r"^\|[^\n]*\bCRITICAL\b", text, re.M | re.I))
+
+
+def checklist_open(fd: Path) -> int:
+    n = 0
+    for p in (fd / "checklists").glob("*.md") if (fd / "checklists").is_dir() else []:
+        n += len(re.findall(r"^\s*[-*]\s*\[ \]", read(p), re.M))
+    return n
+
+
+def open_markers(fid) -> int:
+    s = load_state(fid)
+    if not s.get("worktree"):
+        return 0
+    fd = feature_dir(Path(s["worktree"]), s.get("number"))
+    return len(MARK.findall(read(fd / "spec.md"))) if fd else 0
+
+
+def changed(wt: Path, base: str, path: str) -> bool:
+    return subprocess.run(["git", "diff", "--quiet", base, "--", path], cwd=wt).returncode != 0
+
+
+def build_pack(fid: str, gate: str, wt: Path, s: dict) -> tuple[str, list[str]]:
+    blocking: list[str] = []
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt, check=False)
+    out = [f"# Review pack: {fid} / {gate} gate", "", f"- worktree: `{wt}`", f"- branch: `{branch}`",
+           f"- generated: {now()}", ""]
+    base = s.get("base_ref") or "HEAD"
+
+    if gate in ("constitution", "replan"):
+        const_text = read(wt / CONSTITUTION)
+        const_changed = changed(wt, base, CONSTITUTION)
+        if gate == "constitution":
+            if not const_text or PLACEHOLDER.search(const_text):
+                blocking.append("constitution is missing or still has unfilled template placeholders")
+            if not (wt / ROADMAP).is_file():
+                blocking.append(f"{ROADMAP} was not created")
+        else:
+            if const_changed:
+                blocking.append("the constitution was amended: a human must review the amendment")
+            if not (wt / ROADMAP).is_file():
+                blocking.append(f"{ROADMAP} is missing")
+        out += [f"## Constitution: {'CHANGED' if const_changed else 'unchanged'}", "```diff",
+                *(git("diff", base, "--", CONSTITUTION, cwd=wt, check=False).splitlines()[:120]
+                  if gate == "replan" else const_text.splitlines()[:120]), "```", "",
+                f"## Roadmap (`{ROADMAP}`)", "```diff" if gate == "replan" else "```",
+                *(git("diff", base, "--", ROADMAP, cwd=wt, check=False).splitlines()[:80]
+                  if gate == "replan" else read(wt / ROADMAP).splitlines()[:80]), "```", ""]
+    else:
+        fd = feature_dir(wt, s.get("number"))
+        if fd is None:
+            blocking.append("feature directory not found (did /speckit.specify run?)")
+        else:
+            out.append("## Artifacts")
+            for name in ARTIFACTS[gate]:
+                p = fd / name
+                if p.is_dir():
+                    out.append(f"- `{p.relative_to(wt)}/` ({len(list(p.rglob('*.*')))} files)")
+                elif p.is_file():
+                    out.append(f"- `{p.relative_to(wt)}` ({len(read(p).splitlines())} lines)")
+            out.append("")
+            spec, plan, tasks = read(fd / "spec.md"), read(fd / "plan.md"), read(fd / "tasks.md")
+            if gate == "spec":
+                n = len(MARK.findall(spec))
+                if not spec:
+                    blocking.append("spec.md is missing")
+                if n:
+                    blocking.append(f"{n} open [NEEDS CLARIFICATION] marker(s) in spec.md")
+                pending = read(fd / "clarifications-pending.md")
+                if pending:
+                    out += ["## Clarifications the agent could not settle", "", *pending.splitlines()[:80], ""]
+            elif gate == "plan":
+                if not plan:
+                    blocking.append("plan.md is missing")
+                if MARK.search(plan):
+                    blocking.append("open [NEEDS CLARIFICATION] marker(s) in plan.md")
+                n = checklist_open(fd)
+                if n:
+                    blocking.append(f"{n} unticked requirements-checklist item(s) (implement would stop to ask)")
+                    items = read(fd / "checklists" / "open-items.md")
+                    if items:
+                        out += ["## Checklist items needing a human decision", "", *items.splitlines()[:60], ""]
+            elif gate == "tasks":
+                done, total = task_counts(tasks)
+                analysis = read(fd / "analysis.md")
+                if not total:
+                    blocking.append("tasks.md missing or has no tasks")
+                if not analysis:
+                    blocking.append("analysis.md missing (analyze step produced no report)")
+                elif critical_count(analysis):
+                    blocking.append(f"{critical_count(analysis)} CRITICAL finding(s) in analysis.md")
+                out += [f"## Tasks: {total} defined", ""]
+            elif gate == "pr":
+                done, total = task_counts(tasks)
+                rounds = len(re.findall(r"^##\s+Phase\s+\d+:\s+Convergence", tasks, re.M | re.I))
+                if total == 0 or done < total:
+                    blocking.append(f"{total - done} of {total} tasks not ticked (converge/implement did not settle)")
+                out += [f"## Tasks: {done}/{total} done; convergence rounds appended: {rounds}", ""]
+        if gate == "pr":
+            rc = read(wt / ".sdd-verify" / "verify.exit").strip()
+            if rc != "0":
+                blocking.append("verification failed" if rc else "verification did not run")
+            out += [f"## Verification exit code: `{rc or 'n/a'}`", "```",
+                    *read(wt / ".sdd-verify" / "verify.log").splitlines()[-25:], "```", "",
+                    "## Changes since base", "```", git("diff", "--stat", base, cwd=wt, check=False) or "(none tracked)",
+                    git("status", "--short", cwd=wt, check=False), "```", ""]
+
+    out.append("## Blocking checks" if blocking else "## Blocking checks: none")
+    out += [f"- {b}" for b in blocking]
+    out += ["", f"Decide: `sdd approve {fid} {gate}`  or  `sdd reject {fid} {gate} -m \"feedback\"`"]
+    return "\n".join(out) + "\n", blocking
+
+
+# --------------------------------------------------------------------------- commands run INSIDE the workflows
+def cmd_gate(a) -> int:
+    fid, gate, wt = a.id, a.gate, Path.cwd()
+    s = load_state(fid)
+    d = decision(fid, gate)
+    if d and d.get("decision") == "approved":
+        print(f"{gate} gate approved by {d.get('by')}")
+        return 0
+    if d and d.get("decision") == "rejected":
+        print(f"{gate} gate REJECTED: {d.get('comment')}")
+        return EXIT_REJECTED
+    pack, blocking = build_pack(fid, gate, wt, s)
+    pdir = SDD / "review" / fid
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / f"{gate}.md").write_text(pack)
+    manual = {g.strip() for g in a.manual.split(",") if g.strip()} | ALWAYS_MANUAL
+    if gate not in manual and not blocking:
+        jwrite(SDD / "approvals" / fid / f"{gate}.json",
+               {"decision": "approved", "by": "auto-policy", "at": now(), "comment": "no blocking checks"})
+        audit("gate_auto_approved", fid, gate=gate)
+        print(f"{gate} gate auto-approved (policy: not a manual gate for this risk tier; checks clean)")
+        return 0
+    marker = pdir / f".pending-{gate}"
+    if not marker.exists():
+        marker.write_text(now())
+        audit("gate_pending", fid, gate=gate, blocking=blocking)
+    print(f"AWAITING APPROVAL: {fid} / {gate}\nreview pack: {pdir / (gate + '.md')}")
+    for b in blocking:
+        print(f"  blocking: {b}")
+    return EXIT_PENDING
+
+
+def cmd_finish(a) -> int:
+    fid, wt = a.id, Path.cwd()
+    s = load_state(fid)
+    git("add", "-A", cwd=wt)
+    if git("status", "--porcelain", cwd=wt):
+        subject = {"C-0": "chore: constitution and roadmap"}.get(fid) or (
+            f"chore({fid[2:]}): replanning" if fid.startswith("R-") else f"feat({fid}): {s.get('title') or fid}")
+        git("commit", "-q", "-m", subject, "-m", f"Spec Kit SDD run {s.get('run_id', '?')}; gates approved.", cwd=wt)
+    s["branch"] = git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt)
+    s["finished_at"] = now()
+    save_state(fid, s)
+    audit("finished", fid, branch=s["branch"])
+    print(f"committed on {s['branch']}")
+    return 0
+
+
+def cmd_open_tasks(a) -> int:
+    """Exit 0 when every task is ticked (converged), 1 when work remains. Loop condition for build."""
+    s = load_state(a.id)
+    fd = feature_dir(Path.cwd(), s.get("number"))
+    done, total = task_counts(read(fd / "tasks.md")) if fd else (0, 0)
+    print(f"tasks {done}/{total} done")
+    return 0 if total and done == total else 1
+
+
+# --------------------------------------------------------------------------- run launching
+def launch(fid: str, workflow: str, inputs: dict, extra: dict) -> None:
+    """Create the worktree + branch for a run and start its workflow (stops at the first open gate)."""
+    base = base_branch()
+    wt = SDD / "worktrees" / fid
+    if not wt.exists():
+        # Spec Kit >=0.12 no longer creates git branches itself (that moved to an
+        # optional extension), so the driver owns one branch per run.
+        branch = f"sdd/{fid}"
+        if git("branch", "--list", branch):
+            git("worktree", "add", str(wt), branch)
+        else:
+            git("worktree", "add", "-b", branch, str(wt), base)
+    s = {"id": fid, **extra, "worktree": str(wt), "base_ref": git("rev-parse", "HEAD", cwd=wt), "started_at": now()}
+    save_state(fid, s)
+    cmd = ["specify", "workflow", "run", str(ROOT / "workflows" / workflow)]
+    for k, v in inputs.items():
+        cmd += ["-i", f"{k}={v}"]
+    audit("start", fid, base=base, workflow=workflow)
+    run_logged(cmd, wt, child_env(fid, s), SDD / "logs" / f"{fid}.log")
+    s["run_id"] = newest_run_id(wt)
+    s["branch"] = git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt, check=False)
+    save_state(fid, s)
+
+
+def integration_for(f: dict, defaults: dict) -> str:
+    return f.get("integration", defaults.get("integration", "auto"))
+
+
+def start_one(fid: str, defaults: dict, feats: dict) -> str:
+    f = feats[fid]
+    status, detail = status_of(fid, f)
+    if status != "ready":
+        return f"{fid}: skipped ({status} {detail})".strip()
+    flat = lambda t: " ".join(str(t or "").split())
+    launch(fid, "sdd-feature.yml", {
+        "feature_id": fid, "title": f["title"], "number": str(f["number"]), "slug": f["slug"],
+        "description": flat(f["description"]), "out_of_scope": flat(f.get("out_of_scope")),
+        "tech_approach": flat(f.get("tech_approach")), "clarify_focus": flat(f.get("clarify_focus")),
+        "depends_on": ",".join(f["depends_on"]),
+        "manual_gates": ",".join(sorted(manual_gates(f, defaults))),
+        "test_cmd": f.get("test_cmd", defaults.get("test_cmd", "")),
+        "integration": integration_for(f, defaults),
+    }, {"title": f["title"], "number": f["number"]})
+    return f"{fid}: {' '.join(status_of(fid, f)).strip()}"
+
+
+def start_replan(fid: str) -> None:
+    s = load_state(fid)
+    f = fdef(fid)
+    launch(f"R-{fid}", "sdd-replan.yml", {
+        "feature_id": fid, "title": f.get("title", fid), "spec_dir": s.get("spec_dir", ""),
+        "integration": integration_for(f, _CTX["defaults"]),
+    }, {"title": f"Replanning after {fid}", "origin": fid})
+    audit("replan_started", fid)
+
+
+def merge_branch(fid: str, message: str) -> None:
+    s = load_state(fid)
+    base = base_branch()
+    if git("rev-parse", "--abbrev-ref", "HEAD") != base:
+        raise RuntimeError(f"check out {base} in {ROOT} first")
+    try:
+        git("merge", "--no-ff", s["branch"], "-m", message)
+    except RuntimeError as e:
+        git("merge", "--abort", check=False)
+        raise RuntimeError(f"merge conflict, aborted: {e}") from e
+
+
+def close_pseudo(fid: str) -> str:
+    """Constitution or replan run finished: merge it into base and release whatever waits on it."""
+    s = load_state(fid)
+    try:
+        merge_branch(fid, f"Merge {fid}: {s.get('title', fid)}")
+    except RuntimeError as e:
+        return f"{fid}: finished but NOT merged: {e}"
+    s.update(merged=True, closed=True, closed_at=now())
+    save_state(fid, s)
+    git("worktree", "remove", "--force", s["worktree"], check=False)
+    if fid.startswith("R-"):
+        o = load_state(fid[2:])
+        o["closed"], o["closed_at"] = True, now()
+        save_state(fid[2:], o)
+    audit("closed", fid)
+    return f"{fid}: merged into {base_branch()}; closed" + (f" ({fid[2:]} is now closed)" if fid.startswith("R-") else "")
+
+
+def reconcile() -> list[str]:
+    msgs = []
+    for p in sorted((SDD / "state").glob("*.json")) if (SDD / "state").exists() else []:
+        fid = p.stem
+        if is_pseudo(fid) and not load_state(fid).get("closed") and status_of(fid, fdef(fid))[0] == "done":
+            msgs.append(close_pseudo(fid))
+    return msgs
+
+
+# --------------------------------------------------------------------------- driver commands
+def cmd_validate(a) -> int:
+    defaults, feats = load_manifest()
+    print(f"{len(feats)} features in {len(_CTX['phases'])} phase(s), valid.")
+    for p in _CTX["phases"]:
+        ids = [k for k, f in feats.items() if f["phase"] == p["id"]]
+        print(f"  {p['id']} {p.get('name', '')}: {', '.join(ids) or '(none)'}")
+    print("Dependency waves (a phase also waits for every earlier phase to close):")
+    for i, w in enumerate(waves(feats), 1):
+        print(f"  wave {i}: {', '.join(w)}")
+    if not (_CTX["project"].get("mission") or "").strip():
+        print("note: features.yml has no project.mission; `sdd constitution` needs it")
+    return 0
+
+
+def cmd_status(a) -> int:
+    defaults, feats = load_manifest()
+    rows = []
+    for fid, f in feats.items():
+        st, detail = status_of(fid, f)
+        rows.append({"id": fid, "risk": f["risk"], "phase": f["phase"], "status": st, "detail": detail, "title": f["title"]})
+    for p in sorted((SDD / "state").glob("*.json")) if (SDD / "state").exists() else []:
+        if is_pseudo(p.stem):
+            st, detail = status_of(p.stem, fdef(p.stem))
+            rows.append({"id": p.stem, "risk": "-", "phase": "-", "status": st, "detail": detail,
+                         "title": load_state(p.stem).get("title", "")})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        print(f"{r['id']:10} {r['phase']:4} {r['risk']:7} {r['status']:11} {r['detail']:22} {r['title']}")
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    print("\n" + "  ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    return 0
+
+
+def cmd_constitution(a) -> int:
+    """Step 1 (once): /speckit.constitution from the project block, then docs/roadmap.md."""
+    defaults, feats = load_manifest()
+    if load_state(CONST_ID).get("closed"):
+        die("constitution already defined. Amendments happen through replanning (step 3).")
+    if a.skip:
+        save_state(CONST_ID, {"id": CONST_ID, "title": "Constitution (pre-existing)", "closed": True, "merged": True})
+        audit("constitution_skipped", CONST_ID)
+        print("marked the constitution as already defined; features may start")
+        return 0
+    if load_state(CONST_ID).get("run_id"):
+        die(f"constitution already started: `sdd status`, then approve/reject at its gate")
+    proj = _CTX["project"]
+    if not (proj.get("mission") or "").strip():
+        die("features.yml needs project.mission (and ideally tech_stack, standards) first")
+    prompt = (
+        "Create the project constitution.\n"
+        f"MISSION (why this project exists):\n{proj.get('mission', '').strip()}\n\n"
+        f"TECH STACK (for the engineering team):\n{proj.get('tech_stack', '').strip()}\n\n"
+        f"CODING STANDARDS, BEST PRACTICES, ARCHITECTURE RULES AND STYLE:\n{proj.get('standards', '').strip()}\n\n"
+        "Roadmap: the ordered phases are written to docs/roadmap.md in the next step; reference it."
+    )
+    seed = " | ".join(
+        f"{p['id']} {p.get('name', '')} ({p.get('goal', '')}): " +
+        ", ".join(f"{k} {f['title']}" for k, f in feats.items() if f["phase"] == p["id"])
+        for p in _CTX["phases"])
+    launch(CONST_ID, "sdd-constitution.yml",
+           {"constitution_prompt": prompt, "roadmap_seed": " ".join(seed.split()),
+            "integration": defaults.get("integration", "auto")},
+           {"title": "Constitution and roadmap"})
+    for m in reconcile():
+        print(m)
+    print(f"{CONST_ID}: {' '.join(status_of(CONST_ID, fdef(CONST_ID))).strip()}")
+    return 0
+
+
+def cmd_start(a) -> int:
+    defaults, feats = load_manifest()
+    if a.ids:
+        ids = a.ids
+    else:
+        ids = [fid for fid, f in feats.items() if status_of(fid, f)[0] == "ready"][: a.max]
+    unknown = [i for i in ids if i not in feats]
+    if unknown:
+        die(f"unknown feature(s): {', '.join(unknown)}")
+    if not ids:
+        print("nothing ready to start")
+        return 0
+    with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        for line in ex.map(lambda i: start_one(i, defaults, feats), ids):
+            print(line)
+    return 0
+
+
+def awaiting_gate(fid) -> str:
+    st, gate = status_of(fid, fdef(fid))
+    if st != "awaiting":
+        die(f"{fid} is not awaiting a gate (status: {st} {gate})")
+    return gate
+
+
+def cmd_review(a) -> int:
+    load_manifest()
+    gate = a.gate or awaiting_gate(a.id)
+    p = SDD / "review" / a.id / f"{gate}.md"
+    if not p.exists():
+        die(f"no review pack at {p}")
+    print(p.read_text())
+    if not sys.stdin.isatty():
+        return 0
+    ans = input("[a]pprove / [r]eject / [s]kip > ").strip().lower()
+    if ans.startswith("a"):
+        a.gate, a.by, a.comment, a.allow_open = gate, os.environ.get("USER", "reviewer"), None, False
+        return cmd_approve(a)
+    if ans.startswith("r"):
+        a.gate, a.by = gate, os.environ.get("USER", "reviewer")
+        a.message = input("feedback for the agent > ").strip()
+        return cmd_reject(a)
+    return 0
+
+
+def cmd_approve(a) -> int:
+    load_manifest()
+    gate = a.gate or awaiting_gate(a.id)
+    if gate not in GATES:
+        die(f"unknown gate {gate}; choose from {', '.join(GATES)}")
+    st, cur = status_of(a.id, fdef(a.id))
+    if not (st == "awaiting" and cur == gate):
+        die(f"{a.id} is not awaiting the {gate} gate (status: {st} {cur})")
+    n = open_markers(a.id) if gate == "spec" else 0
+    if n and not a.allow_open:
+        die(f"spec still has {n} open [NEEDS CLARIFICATION] marker(s). Resolve them via "
+            f"`sdd reject {a.id} spec -m ...`, or accept them explicitly with --allow-open.")
+    jwrite(SDD / "approvals" / a.id / f"{gate}.json",
+           {"decision": "approved", "by": a.by or os.environ.get("USER", "reviewer"), "at": now(),
+            "comment": a.comment or ""})
+    audit("approved", a.id, gate=gate, by=a.by or os.environ.get("USER"), open_markers_accepted=n)
+    print(f"approved {a.id} / {gate}. `sdd advance` will continue the run.")
+    return 0
+
+
+def cmd_reject(a) -> int:
+    load_manifest()
+    gate = a.gate or awaiting_gate(a.id)
+    if not a.message:
+        die("a rejection needs feedback: -m \"what to change\"")
+    jwrite(SDD / "approvals" / a.id / f"{gate}.json",
+           {"decision": "rejected", "by": a.by or os.environ.get("USER", "reviewer"), "at": now(),
+            "comment": a.message})
+    audit("rejected", a.id, gate=gate, comment=a.message)
+    print(f"rejected {a.id} / {gate}. `sdd advance` will apply your feedback and re-open the gate.")
+    return 0
+
+
+def revise(fid: str, gate: str, comment: str) -> int:
+    s = load_state(fid)
+    wt = Path(s["worktree"])
+    if is_pseudo(fid):
+        rdir = wt / "docs" / "review"
+    else:
+        fd = feature_dir(wt, s.get("number"))
+        if fd is None:
+            return 1
+        rdir = fd / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    stem = f"{fid}-{gate}" if is_pseudo(fid) else gate
+    n = len(list(rdir.glob(f"{stem}-feedback-*.md"))) + 1
+    fb = rdir / f"{stem}-feedback-{n}.md"
+    fb.write_text(f"# {gate} gate feedback #{n}\n\n{comment}\n")
+    hist = SDD / "approvals" / fid / "_history"
+    hist.mkdir(parents=True, exist_ok=True)
+    (SDD / "approvals" / fid / f"{gate}.json").replace(hist / f"{gate}-{int(time.time())}.json")
+    (SDD / "review" / fid / f".pending-{gate}").unlink(missing_ok=True)
+    audit("revise_start", fid, gate=gate, feedback=str(fb.relative_to(wt)))
+    cmd = ["specify", "workflow", "run", str(ROOT / "workflows/sdd-revise.yml"),
+           "-i", f"feature_id={fid}", "-i", f"gate={gate}", "-i", f"feedback_file={fb.relative_to(wt)}",
+           "-i", f"integration={integration_for(fdef(fid), _CTX['defaults'])}"]
+    rc = run_logged(cmd, wt, child_env(fid, s), SDD / "logs" / f"{fid}.log")
+    audit("revise_done", fid, gate=gate, rc=rc)
+    return rc
+
+
+def advance_one(fid: str) -> str | None:
+    st, detail = status_of(fid, fdef(fid))
+    s = load_state(fid)
+    wt = Path(s.get("worktree", ""))
+    if st == "rejected":
+        rc = revise(fid, detail, decision(fid, detail).get("comment", ""))
+        note = "feedback applied" if rc == 0 else f"revise FAILED (rc={rc}, see .sdd/logs/{fid}.log)"
+    elif st == "approved":
+        note = "resumed"
+    else:
+        return None
+    audit("resume", fid, after=st, gate=detail)
+    run_logged(["specify", "workflow", "resume", s.get("run_id", "")], wt, child_env(fid, s), SDD / "logs" / f"{fid}.log")
+    s["branch"] = git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt, check=False)
+    save_state(fid, s)
+    return f"{fid}: {st} {detail} -> {note} -> {' '.join(status_of(fid, fdef(fid))).strip()}"
+
+
+def advance_all(ids, jobs) -> int:
+    defaults, feats = load_manifest()
+    pseudo = [p.stem for p in sorted((SDD / "state").glob("*.json"))] if (SDD / "state").exists() else []
+    pool = [i for i in (ids or [*feats, *[p for p in pseudo if is_pseudo(p)]])]
+    todo = [i for i in pool if status_of(i, fdef(i))[0] in ("approved", "rejected")]
+    n = len(todo)
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        for line in ex.map(advance_one, todo):
+            if line:
+                print(line)
+    for m in reconcile():
+        print(m)
+        n += 1
+    return n
+
+
+def cmd_advance(a) -> int:
+    if not a.loop:
+        n = advance_all(a.ids, a.jobs)
+        print("nothing to advance" if n == 0 else "")
+        return 0
+    print(f"advancing every {a.loop}s; Ctrl-C to stop")
+    try:
+        while True:
+            advance_all(a.ids, a.jobs)
+            time.sleep(a.loop)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_retry(a) -> int:
+    """Resume a run that failed at a normal step (agent error, timeout), not at a gate."""
+    load_manifest()
+    st, detail = status_of(a.id, fdef(a.id))
+    if st != "failed":
+        die(f"{a.id} is not failed (status: {st} {detail})")
+    s = load_state(a.id)
+    audit("retry", a.id, step=detail)
+    run_logged(["specify", "workflow", "resume", s["run_id"]], Path(s["worktree"]), child_env(a.id, s), SDD / "logs" / f"{a.id}.log")
+    for m in reconcile():
+        print(m)
+    print(f"{a.id}: {' '.join(status_of(a.id, fdef(a.id))).strip()}")
+    return 0
+
+
+def cmd_merge(a) -> int:
+    load_manifest()
+    if is_pseudo(a.id):
+        die("constitution and replanning runs are merged automatically by `sdd advance`")
+    st, detail = status_of(a.id, fdef(a.id))
+    if st != "done":
+        die(f"{a.id} is not done (status: {st} {detail})")
+    s = load_state(a.id)
+    try:
+        merge_branch(a.id, f"Merge {a.id}: {s['title']}")
+    except RuntimeError as e:
+        die(f"{e}\nResolve by hand, then `sdd mark-merged {a.id}`.")
+    return mark_merged(a.id)
+
+
+def mark_merged(fid: str) -> int:
+    load_manifest()
+    s = load_state(fid)
+    wt = Path(s.get("worktree", ""))
+    fd = feature_dir(wt, s.get("number")) if wt.exists() else None
+    if fd is None:
+        hits = sorted((ROOT / "specs").glob(f"{int(s.get('number', 0)):03d}-*"))
+        fd = hits[0] if hits else None
+    s["spec_dir"] = str(fd.relative_to(wt if wt.exists() and str(fd).startswith(str(wt)) else ROOT)) if fd else ""
+    s["merged"], s["merged_at"] = True, now()
+    save_state(fid, s)
+    git("worktree", "remove", "--force", s["worktree"], check=False)
+    audit("merged", fid, branch=s.get("branch"))
+    if _CTX["defaults"].get("replan", True):
+        print(f"{fid}: merged. Replanning (revise constitution, update roadmap) ...")
+        start_replan(fid)
+        for m in reconcile():
+            print(m)
+        print(f"{fid}: {' '.join(status_of(fid, fdef(fid))).strip()}")
+    else:
+        s["closed"] = True
+        save_state(fid, s)
+        print(f"{fid}: merged and closed (replan disabled).")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="sdd", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_):
+        p = sub.add_parser(name, help=help_)
+        p.set_defaults(fn=fn)
+        return p
+
+    add("validate", cmd_validate, "check the manifest; print phases and dependency waves")
+    p = add("status", cmd_status, "show every feature's (and constitution/replan run's) state")
+    p.add_argument("--json", action="store_true")
+    p = add("constitution", cmd_constitution, "step 1 (once): define the constitution and roadmap")
+    p.add_argument("--skip", action="store_true", help="a constitution already exists; unblock features")
+    p = add("start", cmd_start, "step 2: start ready features in isolated worktrees")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--max", type=int, default=5, help="max features to start when no ids given")
+    p.add_argument("--jobs", type=int, default=1, help="features to run in parallel")
+    p = add("review", cmd_review, "show the review pack for a pending gate (prompts if on a TTY)")
+    p.add_argument("id"); p.add_argument("gate", nargs="?")
+    p = add("approve", cmd_approve, "approve a pending gate")
+    p.add_argument("id"); p.add_argument("gate", nargs="?")
+    p.add_argument("--by"); p.add_argument("-m", "--comment")
+    p.add_argument("--allow-open", action="store_true", help="accept open clarification markers")
+    p = add("reject", cmd_reject, "reject a pending gate with feedback for the agent")
+    p.add_argument("id"); p.add_argument("gate", nargs="?")
+    p.add_argument("--by"); p.add_argument("-m", "--message", required=True)
+    p = add("advance", cmd_advance, "continue runs that have a decision on file; close constitution/replan runs")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--loop", type=int, metavar="SECONDS", help="keep polling")
+    p = add("retry", cmd_retry, "resume a run that failed at a normal step")
+    p.add_argument("id")
+    p = add("merge", cmd_merge, "merge a finished feature into base, then start replanning (step 3)")
+    p.add_argument("id")
+    p = add("mark-merged", lambda a: mark_merged(a.id), "record a feature as merged (PR flow), then replan")
+    p.add_argument("id")
+    p = add("gate", cmd_gate, "[workflow] evaluate an approval gate")
+    p.add_argument("id"); p.add_argument("gate", choices=GATES); p.add_argument("--manual", default="")
+    p = add("finish", cmd_finish, "[workflow] commit the run's branch")
+    p.add_argument("id")
+    p = add("open-tasks", cmd_open_tasks, "[workflow] exit 1 while tasks.md still has unticked tasks")
+    p.add_argument("id")
+
+    a = ap.parse_args()
+    return a.fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

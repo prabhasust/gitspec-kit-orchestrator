@@ -1,0 +1,39 @@
+schema_version: "1.0"
+workflow:
+  id: "sdd-constitution"
+  name: "Step 1: define the constitution and the roadmap (run once)"
+  version: "1.0.0"
+  description: >-
+    /speckit.constitution (mission, tech stack, standards, architecture rules,
+    style) then the roadmap (the ordered phases), then one human gate. Run once
+    per project via `sdd constitution`. Later amendments happen in sdd-replan.yml.
+
+requires:
+  speckit_version: ">=0.12.0"
+
+inputs:
+  constitution_prompt: { type: string, required: true }
+  roadmap_seed:        { type: string, required: true }
+  integration:         { type: string, default: "auto" }
+
+steps:
+  - id: constitution
+    command: speckit.constitution
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "{{ inputs.constitution_prompt }}"
+
+  - id: roadmap
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    prompt: >-
+      Follow prompts/roadmap.md in CREATE mode.
+      Phases and the features planned for each: {{ inputs.roadmap_seed }}
+
+  - id: gate-constitution
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate C-0 constitution --manual "constitution"'
+
+  - id: finish
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" finish C-0'

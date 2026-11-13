@@ -1,0 +1,21 @@
+project:
+  mission: "Ship a small, safe identity service."
+  tech_stack: "Python, SQLite."
+  standards: "Tests first. Small modules."
+
+phases:
+  - { id: P1, name: Foundations, goal: "Identity" }
+  - { id: P2, name: Experience,  goal: "Profile and audit" }
+
+defaults:
+  integration: auto
+  test_cmd: "grep -qx ok src/feature.txt"
+  gate_policy:
+    low:    [spec, pr]
+    medium: [spec, plan, pr]
+    high:   [spec, plan, tasks, pr]
+
+features:
+  - { id: F-001, title: Sign in, phase: P1, risk: high, depends_on: [], description: "Users sign in.", out_of_scope: "SSO" }
+  - { id: F-002, title: Profile page, phase: P2, risk: low, depends_on: [F-001], description: "Users edit a profile." }
+  - { id: F-003, title: Audit log, phase: P2, risk: low, depends_on: [], description: "Record actions." }
