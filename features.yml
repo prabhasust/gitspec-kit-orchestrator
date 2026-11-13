@@ -2,17 +2,23 @@
 #
 # Methodology
 #   1. Constitution (once):   project -> /speckit.constitution + docs/roadmap.md   `sdd constitution`
-#   2. Feature phase (each):  specify, clarify, plan, checklist, tasks, analyze,
-#                             implement, converge                                  `sdd start`
-#   3. Replanning (each):     revise constitution, update roadmap                  automatic after `sdd merge`
-#   4. Repeat 2 and 3 for every feature, phase by phase (the roadmap's order).
+#   2. Per wave, in order:
+#        a. FOUNDATION iteration: the wave's prerequisites, run as ordinary features
+#        b. optional entry check (confirms the foundation delivered what the wave needs)
+#        c. the wave's features: specify, clarify, plan, checklist, tasks, analyze,
+#           implement, converge                                                   `sdd start`
+#        d. after each feature merges: replanning (constitution + roadmap)        automatic
+#   3. Wave-boundary replan when the wave is fully closed, before the next wave's foundation.
 #
-# Replace the samples below with your 72 features. Keep ids stable.
+# Replace the samples with your 70+ features. Keep ids stable.
 # - File order sets the Spec Kit feature number (1st entry -> 001-..., 2nd -> 002-...).
-# - A feature starts only when: the constitution is closed, every feature in an
-#   EARLIER phase is closed, and everything in its `depends_on` is closed.
+# - A feature starts only when: the constitution is closed, every EARLIER wave is closed
+#   (all features closed + wave replan done), and everything it depends on is closed.
 #   "Closed" = merged AND its replanning step finished.
-# - `risk` picks the gate policy. constitution, spec and pr gates are ALWAYS manual.
+# - Features listed in a wave's `foundation:` run first. Every OTHER feature in that wave
+#   implicitly depends on all of them; you do not repeat them in `depends_on`. Foundation
+#   features always keep their plan and tasks gates manual, whatever their risk.
+# - constitution, spec and pr gates are ALWAYS manual.
 
 project:                    # step 1 input: what /speckit.constitution is asked to write
   mission: |
@@ -23,14 +29,23 @@ project:                    # step 1 input: what /speckit.constitution is asked 
     Coding standards, best practices, architecture rules and coding style that every
     feature must follow (layering, error handling, testing expectations, naming, etc.).
 
-phases:                     # the roadmap: an ordered sequence of phases
-  - { id: P1, name: Foundations, goal: "Identity and audit: everything else builds on these." }
-  - { id: P2, name: Experience,  goal: "User-facing and admin features on top of the foundations." }
+waves:                      # delivered in this order
+  - id: W1
+    name: Identity and audit
+    goal: "Sign-in and an audit trail that everything else builds on."
+    foundation: [F-001]
+    # entry_check: "make check-env"   # optional shell command, run on the base branch once the
+    #                                  # foundation is closed; fails => wave features stay blocked
+    #                                  # (or sign off by hand: sdd wave-check W1 --accept)
+  - id: W2
+    name: Experience
+    goal: "User-facing and admin features on top of wave 1."
+    foundation: [F-004]
 
 defaults:
   integration: auto         # auto = the agent this project was initialised with
   # base_branch: main       # default: whatever branch the main checkout is on
-  replan: true              # run step 3 after each merge (false = close features at merge)
+  replan: true              # run replanning after each merge and at each wave end
   test_cmd: ""              # e.g. "npm test" or "pytest -q"; blank = skip verification
   gate_policy:              # gates a human must approve, per risk tier
     low:    [spec, pr]      # plan/tasks auto-approve when automated checks are clean
@@ -38,11 +53,21 @@ defaults:
     high:   [spec, plan, tasks, pr]
 
 features:
-  # Fields: id, title, phase, risk, depends_on, description (WHAT, not how),
+  # Fields: id, title, wave, risk, depends_on, description (WHAT, not how),
   #         out_of_scope, tech_approach (HOW, fed to /speckit.plan), clarify_focus
   - id: F-001
+    title: Platform foundation
+    wave: W1
+    risk: high
+    depends_on: []
+    description: |
+      The shared base every wave 1 feature builds on: project skeleton, CI, configuration,
+      logging, a shared error type, and the base data-access layer.
+    out_of_scope: Any user-facing behaviour.
+
+  - id: F-002
     title: User authentication
-    phase: P1
+    wave: W1
     risk: high
     depends_on: []
     description: |
@@ -54,7 +79,7 @@ features:
 
   - id: F-003
     title: Audit log
-    phase: P1
+    wave: W1
     risk: low
     depends_on: []
     description: |
@@ -62,19 +87,29 @@ features:
       admin browse and filter the log.
     out_of_scope: Exporting logs to external systems.
 
-  - id: F-002
-    title: User profile
-    phase: P2
+  - id: F-004
+    title: Notification infrastructure
+    wave: W2
     risk: medium
-    depends_on: [F-001]
+    depends_on: []
+    description: |
+      Shared notification plumbing for wave 2: templates, a delivery queue, and per-user
+      delivery preferences storage.
+    out_of_scope: Any specific notification content.
+
+  - id: F-005
+    title: User profile
+    wave: W2
+    risk: medium
+    depends_on: [F-002]
     description: |
       A signed-in user can view and edit their display name, avatar and
       notification preferences.
 
-  - id: F-004
+  - id: F-006
     title: Admin dashboard
-    phase: P2
+    wave: W2
     risk: medium
-    depends_on: [F-002, F-003]
+    depends_on: [F-005, F-003]
     description: |
       Admin landing page summarising active users and recent audit events.

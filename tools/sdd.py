@@ -9,7 +9,9 @@ Methodology implemented
   1. Constitution (once)    `sdd constitution`  -> workflows/sdd-constitution.yml  (id C-0)
   2. Feature phase (each)   `sdd start`         -> workflows/sdd-feature.yml       (id F-001 ...)
   3. Replanning (each)      automatic on merge  -> workflows/sdd-replan.yml        (id R-F-001 ...)
-  4. Repeat 2 and 3 for every feature, phase by phase (roadmap order).
+  4. Repeat 2 and 3 for every feature, wave by wave. Each wave opens with a FOUNDATION iteration
+     (its prerequisites, run as ordinary features), then an optional entry check, then the wave's
+     features; when the wave is fully closed a wave-boundary replan runs before the next wave.
 
 Division of labour
   * Spec Kit's workflow engine (`specify workflow run/resume`) runs the stages of ONE run.
@@ -50,7 +52,7 @@ CONSTITUTION = ".specify/memory/constitution.md"
 ROADMAP = "docs/roadmap.md"
 
 _lock = threading.Lock()
-_CTX: dict = {"feats": {}, "phases": [], "defaults": {}, "project": {}}
+_CTX: dict = {"feats": {}, "waves": [], "wmap": {}, "defaults": {}, "project": {}}
 
 
 # --------------------------------------------------------------------------- utils
@@ -119,14 +121,15 @@ def load_manifest():
         die("PyYAML is required for this command. Run it with: uv run tools/sdd.py ...")
     data = yaml.safe_load(MANIFEST.read_text()) or {}
     defaults = data.get("defaults") or {}
-    phases = data.get("phases") or [{"id": "P1", "name": "All features", "goal": ""}]
-    phase_ids = [p["id"] for p in phases]
+    # A wave is a business grouping of features, delivered in order. `phases:` is accepted as an alias.
+    waves_ = data.get("waves") or data.get("phases") or [{"id": "W1", "name": "All features", "goal": ""}]
+    wave_ids = [w["id"] for w in waves_]
     feats: dict[str, dict] = {}
     for n, raw in enumerate(data.get("features") or [], 1):
         f = dict(raw)
         f.setdefault("depends_on", [])
         f.setdefault("risk", "medium")
-        f.setdefault("phase", phase_ids[0])
+        f["wave"] = f.get("wave") or f.get("phase") or wave_ids[0]
         f["number"], f["slug"] = n, slugify(f["title"])
         if f["id"] in feats:
             die(f"duplicate feature id {f['id']}")
@@ -134,28 +137,43 @@ def load_manifest():
             die(f"feature id {f['id']} is reserved (C-0 and R-* are used for constitution/replanning)")
         feats[f["id"]] = f
     errs = []
+    if len(set(wave_ids)) != len(wave_ids):
+        errs.append("duplicate wave ids")
+    for w in waves_:
+        if is_pseudo(w["id"]) or w["id"] in feats:
+            errs.append(f"wave id {w['id']} clashes with a feature id or a reserved id")
+        w.setdefault("foundation", [])
+        for fid in w["foundation"]:
+            if fid not in feats:
+                errs.append(f"wave {w['id']} lists unknown foundation feature {fid}")
+            elif feats[fid]["wave"] != w["id"]:
+                errs.append(f"foundation feature {fid} must belong to wave {w['id']} (it is in {feats[fid]['wave']})")
+    wmap = {w["id"]: w for w in waves_}
     for f in feats.values():
-        if f["phase"] not in phase_ids:
-            errs.append(f"{f['id']} is in unknown phase {f['phase']}")
+        if f["wave"] not in wmap:
+            errs.append(f"{f['id']} is in unknown wave {f['wave']}")
+            continue
+        # A foundation feature is the wave's prerequisite iteration; everything else in the wave waits for it.
+        f["foundation"] = f["id"] in wmap[f["wave"]]["foundation"]
+        f["deps_all"] = list(f["depends_on"]) + ([] if f["foundation"] else list(wmap[f["wave"]]["foundation"]))
         if f["risk"] not in (defaults.get("gate_policy") or {}):
             errs.append(f"{f['id']} has risk '{f['risk']}' with no gate_policy entry")
         for d in f["depends_on"]:
             if d not in feats:
                 errs.append(f"{f['id']} depends on unknown {d}")
-            elif f["phase"] in phase_ids and feats[d]["phase"] in phase_ids and \
-                    phase_ids.index(feats[d]["phase"]) > phase_ids.index(f["phase"]):
-                errs.append(f"{f['id']} (phase {f['phase']}) depends on {d} from the LATER phase {feats[d]['phase']}")
-    if not errs and sum(len(w) for w in waves(feats)) != len(feats):
-        errs.append("dependency cycle detected")
+            elif feats[d]["wave"] in wave_ids and wave_ids.index(feats[d]["wave"]) > wave_ids.index(f["wave"]):
+                errs.append(f"{f['id']} (wave {f['wave']}) depends on {d} from the LATER wave {feats[d]['wave']}")
+    if not errs and sum(len(w) for w in dep_levels(feats)) != len(feats):
+        errs.append("dependency cycle detected (a foundation feature cannot depend on a non-foundation feature of its wave)")
     if errs:
         die("manifest errors:\n  " + "\n  ".join(errs))
-    _CTX.update(feats=feats, phases=phases, defaults=defaults, project=data.get("project") or {})
+    _CTX.update(feats=feats, waves=waves_, wmap=wmap, defaults=defaults, project=data.get("project") or {})
     return defaults, feats
 
 
-def waves(feats: dict) -> list[list[str]]:
-    """Kahn's algorithm: each wave only depends on earlier waves."""
-    left = {k: set(v["depends_on"]) for k, v in feats.items()}
+def dep_levels(feats: dict) -> list[list[str]]:
+    """Kahn's algorithm over effective dependencies: level N only depends on earlier levels."""
+    left = {k: set(v.get("deps_all", v["depends_on"])) for k, v in feats.items()}
     out = []
     while left:
         ready = sorted(k for k, d in left.items() if not d)
@@ -170,7 +188,10 @@ def waves(feats: dict) -> list[list[str]]:
 
 
 def manual_gates(f: dict, defaults: dict) -> set[str]:
-    return set((defaults.get("gate_policy") or {}).get(f["risk"], [])) | ALWAYS_MANUAL
+    gates = set((defaults.get("gate_policy") or {}).get(f["risk"], [])) | ALWAYS_MANUAL
+    if f.get("foundation"):
+        gates |= {"plan", "tasks"}  # prerequisites for a whole wave: a human always reviews the design
+    return gates
 
 
 def fdef(fid: str) -> dict:
@@ -212,17 +233,29 @@ def decision(fid, gate) -> dict | None:
     return jread(SDD / "approvals" / fid / f"{gate}.json")
 
 
+def wave_closed(wid: str) -> bool:
+    """A wave is closed when all its features are closed AND its wave-boundary replan finished."""
+    return bool(load_state(wid).get("closed"))
+
+
+def entry_passed(wid: str) -> bool:
+    w = _CTX["wmap"].get(wid) or {}
+    return not w.get("entry_check") or bool(load_state(wid).get("entry_passed"))
+
+
 def unmet_before_start(f: dict) -> list[str]:
-    """What still blocks a not-yet-started feature: constitution, earlier phases, dependencies."""
+    """What still blocks a not-yet-started feature: constitution, earlier waves, foundation and
+    dependencies, and (for non-foundation features) the wave's entry check."""
     unmet = []
     if not load_state(CONST_ID).get("closed"):
         unmet.append("constitution")
-    ids = [p["id"] for p in _CTX["phases"]]
-    mine = ids.index(f["phase"]) if f.get("phase") in ids else 0
-    for pid in ids[:mine]:
-        if any(g["phase"] == pid and not load_state(g["id"]).get("closed") for g in _CTX["feats"].values()):
-            unmet.append(pid)
-    unmet += [d for d in f["depends_on"] if not load_state(d).get("closed")]
+    ids = [w["id"] for w in _CTX["waves"]]
+    mine = ids.index(f["wave"]) if f.get("wave") in ids else 0
+    unmet += [wid for wid in ids[:mine] if not wave_closed(wid)]
+    deps = [d for d in f.get("deps_all", f["depends_on"]) if not load_state(d).get("closed")]
+    unmet += deps
+    if not f.get("foundation") and not deps and f.get("wave") and not entry_passed(f["wave"]):
+        unmet.append("entry-check")
     return unmet
 
 
@@ -575,25 +608,101 @@ def close_pseudo(fid: str) -> str:
     return f"{fid}: merged into {base_branch()}; closed" + (f" ({fid[2:]} is now closed)" if fid.startswith("R-") else "")
 
 
-def reconcile() -> list[str]:
+def start_wave_replan(w: dict) -> None:
+    """Wave-boundary replanning: runs once every feature in the wave is closed, BEFORE the next wave's
+    foundation can start, so what this wave taught shapes the next foundation."""
+    members = [f"{k} {f['title']}" for k, f in _CTX["feats"].items() if f["wave"] == w["id"]]
+    nxt = [x for x in _CTX["waves"]][[x["id"] for x in _CTX["waves"]].index(w["id"]) + 1:][:1]
+    launch(f"R-{w['id']}", "sdd-wave-replan.yml", {
+        "wave_id": w["id"], "wave_name": w.get("name", w["id"]), "features": "; ".join(members),
+        "next_wave": (nxt[0]["id"] + " " + nxt[0].get("name", "")) if nxt else "none (last wave)",
+        "integration": _CTX["defaults"].get("integration", "auto"),
+    }, {"title": f"Wave {w['id']} replanning", "origin": w["id"]})
+    audit("wave_replan_started", w["id"])
+
+
+def settle_waves() -> list[str]:
+    """Close a wave when all its features are closed: start the wave replan, or close at once if
+    replanning is off or the wave is empty."""
     msgs = []
-    for p in sorted((SDD / "state").glob("*.json")) if (SDD / "state").exists() else []:
-        fid = p.stem
-        if is_pseudo(fid) and not load_state(fid).get("closed") and status_of(fid, fdef(fid))[0] == "done":
-            msgs.append(close_pseudo(fid))
+    for w in _CTX["waves"]:
+        wid = w["id"]
+        if wave_closed(wid):
+            continue
+        members = [k for k, f in _CTX["feats"].items() if f["wave"] == wid]
+        if not all(load_state(k).get("closed") for k in members):
+            continue
+        if not members or not _CTX["defaults"].get("replan", True):
+            save_state(wid, {**load_state(wid), "closed": True, "closed_at": now()})
+            audit("wave_closed", wid)
+            msgs.append(f"{wid}: wave closed")
+        elif not load_state(f"R-{wid}"):
+            start_wave_replan(w)
+            msgs.append(f"{wid}: all features closed; wave replanning started")
+    return msgs
+
+
+def run_entry_check(wid: str, accept: bool = False) -> str:
+    """Wave entry check: confirms the foundation delivered what the wave needs, before its features start."""
+    w = _CTX["wmap"][wid]
+    s = load_state(wid)
+    if accept:
+        s.update(entry_passed=True, entry_by=os.environ.get("USER", "reviewer"), entry_at=now())
+        save_state(wid, s)
+        audit("wave_entry_accepted", wid, by=s["entry_by"])
+        return f"{wid}: entry check accepted by a human"
+    rc = run_logged(["sh", "-c", w["entry_check"]], ROOT, dict(os.environ), SDD / "logs" / f"wave-{wid}.log")
+    audit("wave_entry_check", wid, rc=rc, command=w["entry_check"])
+    if rc == 0:
+        s.update(entry_passed=True, entry_at=now())
+        save_state(wid, s)
+        return f"{wid}: entry check passed"
+    return f"{wid}: entry check FAILED (rc={rc}); see .sdd/logs/wave-{wid}.log. Fix it, or `sdd wave-check {wid} --accept`"
+
+
+def entry_checks_due() -> list[str]:
+    msgs = []
+    ids = [w["id"] for w in _CTX["waves"]]
+    for i, w in enumerate(_CTX["waves"]):
+        if not w.get("entry_check") or entry_passed(w["id"]) or not load_state(CONST_ID).get("closed"):
+            continue
+        if all(wave_closed(x) for x in ids[:i]) and all(load_state(f).get("closed") for f in w["foundation"]):
+            msgs.append(run_entry_check(w["id"]))
+    return msgs
+
+
+def reconcile() -> list[str]:
+    """Close finished constitution/replan runs, then settle waves; repeat until nothing changes."""
+    msgs = []
+    for _ in range(20):
+        closed = []
+        for p in sorted((SDD / "state").glob("*.json")) if (SDD / "state").exists() else []:
+            fid = p.stem
+            if is_pseudo(fid) and not load_state(fid).get("closed") and status_of(fid, fdef(fid))[0] == "done":
+                closed.append(close_pseudo(fid))
+        settled = settle_waves()
+        msgs += closed + settled
+        if not closed and not settled:
+            break
     return msgs
 
 
 # --------------------------------------------------------------------------- driver commands
 def cmd_validate(a) -> int:
     defaults, feats = load_manifest()
-    print(f"{len(feats)} features in {len(_CTX['phases'])} phase(s), valid.")
-    for p in _CTX["phases"]:
-        ids = [k for k, f in feats.items() if f["phase"] == p["id"]]
-        print(f"  {p['id']} {p.get('name', '')}: {', '.join(ids) or '(none)'}")
-    print("Dependency waves (a phase also waits for every earlier phase to close):")
-    for i, w in enumerate(waves(feats), 1):
-        print(f"  wave {i}: {', '.join(w)}")
+    print(f"{len(feats)} features in {len(_CTX['waves'])} wave(s), valid.")
+    for w in _CTX["waves"]:
+        ids = [k for k, f in feats.items() if f["wave"] == w["id"]]
+        fnd = [k for k in ids if feats[k]["foundation"]]
+        rest = [k for k in ids if not feats[k]["foundation"]]
+        print(f"  {w['id']} {w.get('name', '')}")
+        print(f"      foundation: {', '.join(fnd) or '(none)'}"
+              + (f"   entry check: {w['entry_check']}" if w.get("entry_check") else ""))
+        print(f"      features:   {', '.join(rest) or '(none)'}")
+    print("Order inside the dependency graph (a wave also waits for every earlier wave to close,")
+    print("and its non-foundation features wait for the wave's foundation):")
+    for i, lvl in enumerate(dep_levels(feats), 1):
+        print(f"  level {i}: {', '.join(lvl)}")
     if not (_CTX["project"].get("mission") or "").strip():
         print("note: features.yml has no project.mission; `sdd constitution` needs it")
     return 0
@@ -604,17 +713,25 @@ def cmd_status(a) -> int:
     rows = []
     for fid, f in feats.items():
         st, detail = status_of(fid, f)
-        rows.append({"id": fid, "risk": f["risk"], "phase": f["phase"], "status": st, "detail": detail, "title": f["title"]})
+        rows.append({"id": fid, "wave": f["wave"], "risk": f["risk"], "status": st, "detail": detail,
+                     "title": ("[foundation] " if f["foundation"] else "") + f["title"]})
     for p in sorted((SDD / "state").glob("*.json")) if (SDD / "state").exists() else []:
         if is_pseudo(p.stem):
             st, detail = status_of(p.stem, fdef(p.stem))
-            rows.append({"id": p.stem, "risk": "-", "phase": "-", "status": st, "detail": detail,
+            rows.append({"id": p.stem, "wave": "-", "risk": "-", "status": st, "detail": detail,
                          "title": load_state(p.stem).get("title", "")})
     if a.json:
         print(json.dumps(rows, indent=2))
         return 0
+    for w in _CTX["waves"]:
+        members = [k for k, f in feats.items() if f["wave"] == w["id"]]
+        n = sum(1 for k in members if load_state(k).get("closed"))
+        entry = "" if not w.get("entry_check") else ("  entry check: " + ("passed" if entry_passed(w["id"]) else "pending"))
+        print(f"WAVE {w['id']} {w.get('name', '')}: {n}/{len(members)} closed"
+              f"{'  [wave closed]' if wave_closed(w['id']) else ''}{entry}")
+    print()
     for r in rows:
-        print(f"{r['id']:10} {r['phase']:4} {r['risk']:7} {r['status']:11} {r['detail']:22} {r['title']}")
+        print(f"{r['id']:10} {r['wave']:4} {r['risk']:7} {r['status']:11} {r['detail']:22} {r['title']}")
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -642,12 +759,14 @@ def cmd_constitution(a) -> int:
         f"MISSION (why this project exists):\n{proj.get('mission', '').strip()}\n\n"
         f"TECH STACK (for the engineering team):\n{proj.get('tech_stack', '').strip()}\n\n"
         f"CODING STANDARDS, BEST PRACTICES, ARCHITECTURE RULES AND STYLE:\n{proj.get('standards', '').strip()}\n\n"
-        "Roadmap: the ordered phases are written to docs/roadmap.md in the next step; reference it."
+        "Roadmap: the ordered waves (each opens with a foundation iteration) are written to "
+        "docs/roadmap.md in the next step; reference it."
     )
     seed = " | ".join(
-        f"{p['id']} {p.get('name', '')} ({p.get('goal', '')}): " +
-        ", ".join(f"{k} {f['title']}" for k, f in feats.items() if f["phase"] == p["id"])
-        for p in _CTX["phases"])
+        f"{w['id']} {w.get('name', '')} ({w.get('goal', '')}): foundation first: " +
+        (", ".join(f"{k} {feats[k]['title']}" for k in w["foundation"]) or "none") + "; then: " +
+        (", ".join(f"{k} {f['title']}" for k, f in feats.items() if f["wave"] == w["id"] and not f["foundation"]) or "none")
+        for w in _CTX["waves"])
     launch(CONST_ID, "sdd-constitution.yml",
            {"constitution_prompt": prompt, "roadmap_seed": " ".join(seed.split()),
             "integration": defaults.get("integration", "auto")},
@@ -660,6 +779,8 @@ def cmd_constitution(a) -> int:
 
 def cmd_start(a) -> int:
     defaults, feats = load_manifest()
+    for m in [*reconcile(), *entry_checks_due()]:
+        print(m)
     if a.ids:
         ids = a.ids
     else:
@@ -673,6 +794,18 @@ def cmd_start(a) -> int:
     with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
         for line in ex.map(lambda i: start_one(i, defaults, feats), ids):
             print(line)
+    return 0
+
+
+def cmd_wave_check(a) -> int:
+    """Run (or, with --accept, sign off) a wave's entry check."""
+    load_manifest()
+    if a.wave not in _CTX["wmap"]:
+        die(f"unknown wave {a.wave}")
+    if not _CTX["wmap"][a.wave].get("entry_check") and not a.accept:
+        print(f"{a.wave} has no entry_check; nothing to run")
+        return 0
+    print(run_entry_check(a.wave, accept=a.accept))
     return 0
 
 
@@ -865,6 +998,8 @@ def mark_merged(fid: str) -> int:
         s["closed"] = True
         save_state(fid, s)
         print(f"{fid}: merged and closed (replan disabled).")
+        for m in reconcile():
+            print(m)
     return 0
 
 
@@ -877,7 +1012,7 @@ def main() -> int:
         p.set_defaults(fn=fn)
         return p
 
-    add("validate", cmd_validate, "check the manifest; print phases and dependency waves")
+    add("validate", cmd_validate, "check the manifest; print waves, foundations and dependency order")
     p = add("status", cmd_status, "show every feature's (and constitution/replan run's) state")
     p.add_argument("--json", action="store_true")
     p = add("constitution", cmd_constitution, "step 1 (once): define the constitution and roadmap")
@@ -886,6 +1021,8 @@ def main() -> int:
     p.add_argument("ids", nargs="*")
     p.add_argument("--max", type=int, default=5, help="max features to start when no ids given")
     p.add_argument("--jobs", type=int, default=1, help="features to run in parallel")
+    p = add("wave-check", cmd_wave_check, "run a wave's entry check (or --accept to sign it off by hand)")
+    p.add_argument("wave"); p.add_argument("--accept", action="store_true")
     p = add("review", cmd_review, "show the review pack for a pending gate (prompts if on a TTY)")
     p.add_argument("id"); p.add_argument("gate", nargs="?")
     p = add("approve", cmd_approve, "approve a pending gate")

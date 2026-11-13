@@ -8,10 +8,12 @@ The mission and tech stack live in the constitution, not here.
 
 Write `docs/roadmap.md` from the phases and per-phase features you were given:
 
-- One `## Phase <id>: <name>` section per phase, in order, with the phase goal.
-- Under each, one bullet per feature: `- [ ] <id> <title>: <one-line outcome>`.
-- A `## Sequencing notes` section: why the phases are in this order and what each
-  phase unlocks.
+- One `## Wave <id>: <name>` section per wave, in order, with the wave goal.
+- Under each wave, a `### Foundation` list first (the prerequisite iteration that must close
+  before anything else in the wave), then `### Features`. One bullet per feature:
+  `- [ ] <id> <title>: <one-line outcome>`.
+- A `## Sequencing notes` section: why the waves are in this order and what each
+  foundation unlocks.
 - Add nothing the input does not support. Do not invent features.
 
 ## UPDATE mode (replanning, after a feature is merged)

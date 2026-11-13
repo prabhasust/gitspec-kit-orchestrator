@@ -3,9 +3,17 @@ project:
   tech_stack: "Python, SQLite."
   standards: "Tests first. Small modules."
 
-phases:
-  - { id: P1, name: Foundations, goal: "Identity" }
-  - { id: P2, name: Experience,  goal: "Profile and audit" }
+waves:
+  - id: W1
+    name: Identity
+    goal: "Sign-in on a solid base"
+    foundation: [F-001]
+    entry_check: "test -f src/feature.txt"      # passes once the foundation has merged
+  - id: W2
+    name: Experience
+    goal: "Profile and audit"
+    foundation: [F-003]
+    entry_check: "test -f never-exists"          # fails until a human signs it off
 
 defaults:
   integration: auto
@@ -16,6 +24,7 @@ defaults:
     high:   [spec, plan, tasks, pr]
 
 features:
-  - { id: F-001, title: Sign in, phase: P1, risk: high, depends_on: [], description: "Users sign in.", out_of_scope: "SSO" }
-  - { id: F-002, title: Profile page, phase: P2, risk: low, depends_on: [F-001], description: "Users edit a profile." }
-  - { id: F-003, title: Audit log, phase: P2, risk: low, depends_on: [], description: "Record actions." }
+  - { id: F-001, title: Platform foundation, wave: W1, risk: high, depends_on: [], description: "Shared base.", out_of_scope: "UI" }
+  - { id: F-002, title: Sign in,             wave: W1, risk: low,  depends_on: [], description: "Users sign in." }
+  - { id: F-003, title: Messaging base,      wave: W2, risk: low,  depends_on: [], description: "Queue and templates." }
+  - { id: F-004, title: Profile page,        wave: W2, risk: low,  depends_on: [], description: "Users edit a profile." }
