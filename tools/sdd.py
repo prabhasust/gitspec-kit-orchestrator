@@ -827,7 +827,14 @@ def cmd_review(a) -> int:
         return 0
     ans = input("[a]pprove / [r]eject / [s]kip > ").strip().lower()
     if ans.startswith("a"):
-        a.gate, a.by, a.comment, a.allow_open = gate, os.environ.get("USER", "reviewer"), None, False
+        n = open_markers(a.id) if gate == "spec" else 0
+        allow = False
+        if n:
+            if not input(f"{n} open [NEEDS CLARIFICATION] marker(s) remain. Accept them anyway? [y/N] ").strip().lower().startswith("y"):
+                print("Not approved. Re-run and choose [r]eject to send feedback.")
+                return 0
+            allow = True
+        a.gate, a.by, a.comment, a.allow_open = gate, os.environ.get("USER", "reviewer"), None, allow
         return cmd_approve(a)
     if ans.startswith("r"):
         a.gate, a.by = gate, os.environ.get("USER", "reviewer")
@@ -1003,6 +1010,186 @@ def mark_merged(fid: str) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- guided wave loop
+Q_GATE = "[a]pprove / [r]eject / [s]kip / [q]uit > "
+Q_MARKERS = "open [NEEDS CLARIFICATION] marker(s) remain. Accept them anyway? [y/N] "
+Q_FEEDBACK = "feedback for the agent (what should change) > "
+Q_MERGE = "Merge into the base branch and start replanning? [y/N] "
+Q_ENTRY = "Sign the entry check off by hand? [y/N] "
+Q_CONST = "Start the constitution now? [y/N] "
+Q_RETRY = "Retry the failed step? [y/N] "
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        return "q"
+
+
+def guided_gate(fid: str, gate: str) -> str:
+    """Show the review pack and take a decision. Returns approved, rejected, skipped or quit."""
+    p = SDD / "review" / fid / f"{gate}.md"
+    bar = "-" * 72
+    print(f"\n{bar}\n{fid} is waiting for you at the {gate} gate\n{bar}")
+    print(p.read_text() if p.exists() else "(no review pack found)")
+    while True:
+        ans = ask(Q_GATE)
+        if ans.startswith("a"):
+            n = open_markers(fid) if gate == "spec" else 0
+            if n and not ask(f"{n} {Q_MARKERS}").startswith("y"):
+                print("Not approved. Choose [r]eject to send feedback instead.")
+                continue
+            try:
+                cmd_approve(argparse.Namespace(id=fid, gate=gate, by=None, comment=None, allow_open=bool(n)))
+            except SystemExit:
+                return "skipped"
+            return "approved"
+        if ans.startswith("r"):
+            msg = ask(Q_FEEDBACK)
+            if not msg or msg == "q":
+                print("Feedback is required to reject; not rejected.")
+                continue
+            cmd_reject(argparse.Namespace(id=fid, gate=gate, by=None, message=msg))
+            return "rejected"
+        if ans.startswith("s"):
+            return "skipped"
+        if ans.startswith("q"):
+            return "quit"
+
+
+def cmd_wave(a) -> int:
+    """Guided loop for one wave: foundation first, then its features, stopping at each human gate."""
+    defaults, feats = load_manifest()
+    wid = a.wave
+    if wid not in _CTX["wmap"]:
+        die(f"unknown wave {wid}. Waves: {', '.join(w['id'] for w in _CTX['waves'])}")
+    tty = sys.stdin.isatty() and not a.no_prompt
+    ids = [w["id"] for w in _CTX["waves"]]
+    open_before = [x for x in ids[: ids.index(wid)] if not wave_closed(x)]
+    if open_before:
+        die(f"wave {wid} cannot start: earlier wave(s) not closed: {', '.join(open_before)}.\n"
+            f"Finish them first: `sdd wave {open_before[0]}`")
+    members = sorted((k for k, f in feats.items() if f["wave"] == wid), key=lambda k: (not feats[k]["foundation"], feats[k]["number"]))
+    scope = [CONST_ID, *members, *[f"R-{k}" for k in members], f"R-{wid}"]
+    skipped: set[tuple[str, str]] = set()
+    declined_entry = declined_merge = declined_retry = False
+    print(f"Wave {wid} ({_CTX['wmap'][wid].get('name', '')}): "
+          f"foundation {', '.join(_CTX['wmap'][wid]['foundation']) or 'none'}; "
+          f"features {', '.join(k for k in members if not feats[k]['foundation']) or 'none'}")
+
+    def table() -> None:
+        for k in members:
+            st, d = status_of(k, feats[k])
+            print(f"  {k:8} {st:11} {d:22} {'[foundation] ' if feats[k]['foundation'] else ''}{feats[k]['title']}")
+
+    for rnd in range(1, a.max_rounds + 1):
+        acted = False
+        # --- constitution comes first, once
+        if not load_state(CONST_ID).get("closed"):
+            if not load_state(CONST_ID).get("run_id"):
+                if tty and ask(Q_CONST).startswith("y"):
+                    cmd_constitution(argparse.Namespace(skip=False))
+                    acted = True
+                else:
+                    die("the constitution is not defined yet: run `sdd constitution` (or `sdd constitution --skip`).")
+        msgs = reconcile()
+        if not declined_entry:
+            for m in entry_checks_due():
+                msgs.append(m)
+                if "FAILED" in m:
+                    print(m)
+                    if tty and ask(Q_ENTRY).startswith("y"):
+                        msgs.append(run_entry_check(wid, accept=True))
+                    else:
+                        declined_entry = True
+                    msgs = [x for x in msgs if x is not m]
+        for m in msgs:
+            print(m)
+        acted |= bool(msgs)
+        if wave_closed(wid):
+            print(f"\nWave {wid} is complete: every feature is merged and replanned, and the wave replan is approved.")
+            table()
+            return 0
+
+        # --- start whatever is ready (the foundation first, because the rest are blocked on it)
+        ready = [k for k in members if status_of(k, feats[k])[0] == "ready"]
+        if ready:
+            print(f"\nStarting: {', '.join(ready)} (agent stages run now; logs in .sdd/logs/)")
+            with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+                for line in ex.map(lambda i: start_one(i, defaults, feats), ready):
+                    print(line)
+            acted = True
+
+        # --- continue everything that already has a decision
+        live = [i for i in scope if load_state(i).get("run_id")]
+        if live and advance_all(live, a.jobs):
+            acted = True
+
+        # --- merge finished features
+        for k in members:
+            if status_of(k, feats[k])[0] != "done":
+                continue
+            if a.auto_merge or (tty and not declined_merge and ask(f"\n{k} passed every gate. {Q_MERGE}").startswith("y")):
+                try:
+                    merge_branch(k, f"Merge {k}: {load_state(k)['title']}")
+                    mark_merged(k)
+                    acted = True
+                except RuntimeError as e:
+                    print(f"{k}: {e}\nResolve by hand, then `sdd mark-merged {k}`.")
+            elif tty:
+                declined_merge = True
+            else:
+                print(f"{k} is ready to merge: `sdd merge {k}` (or re-run with --auto-merge)")
+
+        # --- failed runs need a human, too
+        failed = [(k, status_of(k, fdef(k))[1]) for k in scope if load_state(k).get("run_id") and status_of(k, fdef(k))[0] == "failed"]
+        for k, step in failed:
+            print(f"{k} failed at step '{step}'. See .sdd/logs/{k}.log")
+            if tty and not declined_retry and ask(Q_RETRY).startswith("y"):
+                cmd_retry(argparse.Namespace(id=k))
+                acted = True
+            else:
+                declined_retry = True
+
+        # --- human gates
+        pending = [(i, g) for i in scope if load_state(i).get("run_id")
+                   for st, g in [status_of(i, fdef(i))] if st == "awaiting" and (i, g) not in skipped]
+        if pending:
+            if not tty:
+                print(f"\nWaiting on you ({len(pending)}):")
+                for i, g in pending:
+                    print(f"  {i:10} {g:13} review: sdd review {i}   approve: sdd approve {i} {g}   reject: sdd reject {i} {g} -m \"...\"")
+                table()
+                if a.poll:
+                    time.sleep(a.poll)
+                    continue
+                print("\nDecide, then re-run `sdd wave " + wid + "` to continue.")
+                return 0
+            for i, g in pending:
+                outcome = guided_gate(i, g)
+                if outcome == "quit":
+                    print("Stopped. Re-run `sdd wave " + wid + "` any time; nothing is lost.")
+                    return 0
+                if outcome == "skipped":
+                    skipped.add((i, g))
+                else:
+                    acted = True
+            continue
+
+        if not acted:
+            print(f"\nWave {wid} is not complete and nothing can move right now:")
+            table()
+            blockers = {status_of(k, feats[k])[1] for k in members if status_of(k, feats[k])[0] == "blocked"}
+            if blockers:
+                print("Blocked on: " + ", ".join(sorted(b for x in blockers for b in x.replace("needs ", "").split(","))))
+            return 1 if failed else 0
+    print(f"Stopped after {a.max_rounds} rounds. Re-run `sdd wave {wid}` to continue.")
+    table()
+    return 0
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="sdd", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1021,6 +1208,13 @@ def main() -> int:
     p.add_argument("ids", nargs="*")
     p.add_argument("--max", type=int, default=5, help="max features to start when no ids given")
     p.add_argument("--jobs", type=int, default=1, help="features to run in parallel")
+    p = add("wave", cmd_wave, "GUIDED: run one whole wave (foundation, then features) with approvals along the way")
+    p.add_argument("wave")
+    p.add_argument("--auto-merge", action="store_true", help="merge each feature after its pr gate (default: ask)")
+    p.add_argument("--jobs", type=int, default=1, help="features to run in parallel")
+    p.add_argument("--no-prompt", action="store_true", help="never prompt; run one round, list what awaits you")
+    p.add_argument("--poll", type=int, metavar="SECONDS", help="without a terminal: keep waiting for approvals made elsewhere")
+    p.add_argument("--max-rounds", type=int, default=200)
     p = add("wave-check", cmd_wave_check, "run a wave's entry check (or --accept to sign it off by hand)")
     p.add_argument("wave"); p.add_argument("--accept", action="store_true")
     p = add("review", cmd_review, "show the review pack for a pending gate (prompts if on a TTY)")

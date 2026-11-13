@@ -60,20 +60,39 @@ are about ordering inside the graph; they are not your business waves.
 git init -b main && git add -A && git commit -m baseline   # worktrees branch from a commit
 # edit features.yml: project, waves (with foundation lists), your features
 uv run tools/sdd.py validate            # manifest check: waves, foundations, dependency order
-uv run tools/sdd.py constitution        # STEP 1; review at the constitution gate
-uv run tools/sdd.py status              # waves summary, then every feature and replan run
-uv run tools/sdd.py review C-0          # read the pack, approve or reject
-uv run tools/sdd.py advance             # continue everything that has a decision (or --loop 30)
-uv run tools/sdd.py start --max 5       # starts the ready features (a wave's foundation first)
-uv run tools/sdd.py review F-001
-uv run tools/sdd.py advance
-uv run tools/sdd.py merge F-001         # merges, then replanning starts automatically
-uv run tools/sdd.py advance             # after approving a replan gate (feature or wave)
-uv run tools/sdd.py wave-check W2       # run the entry check now; add --accept to sign off by hand
+uv run tools/sdd.py constitution        # STEP 1 (once); you review it at the constitution gate
 ```
 
+**Then, one command per wave:**
+
+```bash
+uv run tools/sdd.py wave W1             # guided: you give the wave number, it navigates you
+uv run tools/sdd.py wave W2             # only after W1 is complete
+```
+
+`sdd wave <id>` runs the whole wave and talks to you only where a human decision is needed:
+
+1. Checks the constitution is defined and every earlier wave is closed (and tells you what to do if not).
+2. Starts the wave's **foundation** features; the wave's other features stay blocked behind them.
+3. Runs the agent stages unattended (specify, clarify, plan, checklist, tasks, analyze, implement,
+   converge), logging to `.sdd/logs/`.
+4. **Stops at each gate**, shows you the review pack, and asks
+   `[a]pprove / [r]eject / [s]kip / [q]uit`. Reject asks for feedback and the agent revises in place.
+   Open clarification markers need an explicit "accept anyway".
+5. Runs the wave's **entry check** after the foundation (and offers a sign-off if it fails).
+6. Offers to merge each finished feature (`--auto-merge` to skip the question), then runs its replanning.
+7. When every feature is closed, runs the **wave replan** (gate) and reports `Wave W1 is complete`.
+
+`[q]uit` is always safe: re-run `sdd wave W1` and it picks up where it stopped.
+Without a terminal (CI, a second window) use `--no-prompt`: it runs one round, lists what awaits
+you with the exact approve/reject commands, and exits; add `--poll 30` to keep waiting for
+approvals made elsewhere. `--jobs N` runs independent features in parallel.
+
+The individual commands remain for finer control: `status`, `review`, `approve`, `reject`,
+`advance`, `retry`, `merge`, `mark-merged`, `start`, `wave-check`.
+
 Already have a constitution? `sdd constitution --skip`. Run `uv run tools/sdd.py -h` for all
-commands. `tests/e2e.sh` runs the whole flow against a fake agent in about 30 seconds, free.
+commands. `tests/e2e.sh` and `tests/e2e-wave.sh` run everything against a fake agent, free.
 
 ## How approval works
 
@@ -112,7 +131,8 @@ so you can review many features at once and `advance` runs the agent stages unat
 
 ## What is and isn't verified
 
-Verified (57 checks in `tests/e2e.sh`, real `specify` engine, fake agent): constitution then
+Verified (57 checks in `tests/e2e.sh` plus 24 in `tests/e2e-wave.sh`, which drives `sdd wave` under a real
+pseudo-terminal; real `specify` engine, fake agent): constitution then
 roadmap then gate, features blocked until it closes, waves in order, foundation-before-wave
 (including the foundation's forced manual gates), wave entry check (pass, fail, human sign-off),
 wave-boundary replan gating the next wave, dependency scheduling,
