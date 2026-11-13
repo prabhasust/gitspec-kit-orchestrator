@@ -7,57 +7,92 @@ swappable: Spec Kit has integrations for Copilot, Claude, Gemini, Codex and abou
 ## The methodology, as implemented
 
 ```
-STEP 1  Constitution (once)      sdd constitution          workflows/sdd-constitution.yml
+STEP 1  Constitution (once)         sdd constitution         workflows/sdd-constitution.yml
           /speckit.constitution  (mission, tech stack, standards, architecture rules, style)
-          + docs/roadmap.md      (ordered phases)          ──► [constitution gate]
+          + docs/roadmap.md      (ordered waves, each opening with a foundation)
+                                                                  ──► [constitution gate]
 
-STEP 2  Feature phase (each)     sdd start                 workflows/sdd-feature.yml
-          /speckit.specify  → /speckit.clarify                       ──► [spec gate]
-          /speckit.plan     → /speckit.checklist (+ resolve)         ──► [plan gate]
-          /speckit.tasks    → /speckit.analyze                       ──► [tasks gate]
-          ┌► /speckit.implement → verify (+1 auto-repair) → /speckit.converge ┐ repeat while
-          └───────────────── converge appended tasks ◄──────────────────────┘ tasks remain (max 3)
-                                                                     ──► [pr gate] → commit
-
-STEP 3  Replanning (each)        automatic after `sdd merge`   workflows/sdd-replan.yml
-          /speckit.constitution (amend ONLY if the feature earned it) + update docs/roadmap.md
-                                                                     ──► [replan gate]
-
-STEP 4  Loop: steps 2 and 3 repeat for every feature, phase by phase.
+FOR EACH WAVE, IN ORDER (W1, W2, ...)
+  A  FOUNDATION iteration           the wave's `foundation:` features, run as ordinary features
+       (prerequisites: shared modules, schemas, contracts, CI ...). plan + tasks gates always manual.
+  B  Entry check (optional)         `entry_check:` shell command on the base branch, or a human
+       sign-off (`sdd wave-check W2 --accept`). Fails => the wave's features stay blocked.
+  C  Wave features                  sdd start                workflows/sdd-feature.yml
+       /speckit.specify  → /speckit.clarify                             ──► [spec gate]
+       /speckit.plan     → /speckit.checklist (+ resolve)               ──► [plan gate]
+       /speckit.tasks    → /speckit.analyze                             ──► [tasks gate]
+       ┌► /speckit.implement → verify (+1 auto-repair) → /speckit.converge ┐ repeat while
+       └──────────────── converge appended tasks ◄────────────────────────┘ tasks remain (max 3)
+                                                                        ──► [pr gate] → commit
+  D  Per-feature replanning         automatic after `sdd merge`   workflows/sdd-replan.yml
+       amend the constitution ONLY if the feature earned it + update docs/roadmap.md
+                                                                        ──► [replan gate]
+  E  Wave-boundary replan           automatic when every feature in the wave is closed
+       workflows/sdd-wave-replan.yml: recurring lessons -> constitution, roadmap update, and a
+       "Handoff to <next wave>" listing the prerequisites the next foundation must deliver.
+       Gate ALWAYS manual: you then adjust the next wave's `foundation:` in features.yml.
 ```
 
-| Your methodology | Where it lives |
+| Your approach | Where it lives |
 |---|---|
-| Mission, tech stack | `project:` in `features.yml` → `/speckit.constitution` prompt → `.specify/memory/constitution.md` |
-| Roadmap (sequence of phases) | `phases:` in `features.yml` → `docs/roadmap.md`; the driver enforces the order |
-| Specification (scope, decisions, context) | `spec.md` (+ `checklists/requirements.md` from specify), from each feature's `description` and `out_of_scope` |
-| Plan (how) | `plan.md`, `data-model.md`, `research.md`, `quickstart.md`, from each feature's `tech_approach` |
-| Task groups, ordered steps | `tasks.md` |
-| Done criteria / validation | acceptance criteria in `spec.md`, the checklists, `analysis.md`, your `test_cmd`, `converge`, and the PR gate |
-| Revise constitution, update roadmap | step 3 workflow, after every merge |
+| Split 70+ features into waves | `waves:` in `features.yml` (ordered); each feature has a `wave:` |
+| Foundation iteration before each wave | `foundation: [ids]` on the wave. Every other feature in the wave **implicitly depends on all of them** |
+| Wave prerequisites verified | optional `entry_check:` per wave, or a recorded human sign-off |
+| Learning between waves | wave-boundary replan (step E), which runs before the next wave's foundation can start |
+| Mission, tech stack | `project:` in `features.yml` → `/speckit.constitution` → `.specify/memory/constitution.md` |
+| Roadmap | `docs/roadmap.md`, kept current by every replan |
+| Specification | `spec.md` (+ `checklists/requirements.md`), from each feature's `description` and `out_of_scope` |
+| Plan (how) | `plan.md`, `data-model.md`, `research.md`, `quickstart.md`, from `tech_approach` |
+| Ordered tasks | `tasks.md` |
+| Validation | acceptance criteria, the checklists, `analysis.md`, your `test_cmd`, `converge`, the PR gate |
 
-A feature starts only when the constitution is closed, every feature in an earlier phase is
-**closed**, and its `depends_on` are closed. **Closed = merged and replanned.**
+A feature starts only when: the constitution is closed; **every earlier wave is closed** (all its
+features closed and its wave replan done); everything it depends on, including its wave's
+foundation, is closed; and, for non-foundation features, the wave's entry check has passed.
+**Closed = merged and replanned.**
+
+`sdd validate` prints each wave's foundation and features. Its "dependency graph order" levels
+are about ordering inside the graph; they are not your business waves.
 
 ## Quick start
 
 ```bash
 git init -b main && git add -A && git commit -m baseline   # worktrees branch from a commit
-# edit features.yml: project (mission/tech stack/standards), phases, your features
-uv run tools/sdd.py validate            # manifest check, phases and dependency waves
-uv run tools/sdd.py constitution        # STEP 1; review at the constitution gate
-uv run tools/sdd.py status
-uv run tools/sdd.py review C-0          # read the pack, approve or reject
-uv run tools/sdd.py advance             # continue everything that has a decision (or --loop 30)
-uv run tools/sdd.py start --max 5       # STEP 2 for up to 5 ready features
-uv run tools/sdd.py review F-001
-uv run tools/sdd.py advance
-uv run tools/sdd.py merge F-001         # merges, then STEP 3 starts automatically
-uv run tools/sdd.py advance             # after approving the replan gate, if it asked for one
+# edit features.yml: project, waves (with foundation lists), your features
+uv run tools/sdd.py validate            # manifest check: waves, foundations, dependency order
+uv run tools/sdd.py constitution        # STEP 1 (once); you review it at the constitution gate
 ```
 
+**Then, one command per wave:**
+
+```bash
+uv run tools/sdd.py wave W1             # guided: you give the wave number, it navigates you
+uv run tools/sdd.py wave W2             # only after W1 is complete
+```
+
+`sdd wave <id>` runs the whole wave and talks to you only where a human decision is needed:
+
+1. Checks the constitution is defined and every earlier wave is closed (and tells you what to do if not).
+2. Starts the wave's **foundation** features; the wave's other features stay blocked behind them.
+3. Runs the agent stages unattended (specify, clarify, plan, checklist, tasks, analyze, implement,
+   converge), logging to `.sdd/logs/`.
+4. **Stops at each gate**, shows you the review pack, and asks
+   `[a]pprove / [r]eject / [s]kip / [q]uit`. Reject asks for feedback and the agent revises in place.
+   Open clarification markers need an explicit "accept anyway".
+5. Runs the wave's **entry check** after the foundation (and offers a sign-off if it fails).
+6. Offers to merge each finished feature (`--auto-merge` to skip the question), then runs its replanning.
+7. When every feature is closed, runs the **wave replan** (gate) and reports `Wave W1 is complete`.
+
+`[q]uit` is always safe: re-run `sdd wave W1` and it picks up where it stopped.
+Without a terminal (CI, a second window) use `--no-prompt`: it runs one round, lists what awaits
+you with the exact approve/reject commands, and exits; add `--poll 30` to keep waiting for
+approvals made elsewhere. `--jobs N` runs independent features in parallel.
+
+The individual commands remain for finer control: `status`, `review`, `approve`, `reject`,
+`advance`, `retry`, `merge`, `mark-merged`, `start`, `wave-check`.
+
 Already have a constitution? `sdd constitution --skip`. Run `uv run tools/sdd.py -h` for all
-commands. `tests/e2e.sh` runs all four steps against a fake agent in about 20 seconds, free.
+commands. `tests/e2e.sh` and `tests/e2e-wave.sh` run everything against a fake agent, free.
 
 ## How approval works
 
@@ -71,7 +106,8 @@ so you can review many features at once and `advance` runs the agent stages unat
   feedback in the repo), then re-opens the same gate. Works for every gate, including the
   constitution and replan gates.
 - **Always manual:** constitution, spec, pr. **Risk-tiered:** plan and tasks (`gate_policy`).
-  **Replan** is manual only when the constitution was actually amended.
+  **Per-feature replan** is manual only when the constitution was amended; **wave replan** is always manual.
+  **Foundation features** always keep plan and tasks manual.
 - **Auto-approval needs clean checks**, and a gate never auto-approves with a blocking check:
   open `[NEEDS CLARIFICATION]` markers, unticked checklist items, a CRITICAL analyze finding,
   unticked tasks, failed verification, an amended constitution.
@@ -88,15 +124,18 @@ so you can review many features at once and `advance` runs the agent stages unat
   untouched when converged. "Tasks still unticked" is therefore the exact loop condition. After 3
   rounds the loop stops and the PR gate shows what remains.
 - Spec Kit 0.12 no longer creates git branches itself, so the driver makes one per run
-  (`sdd/F-001`, `sdd/C-0`, `sdd/R-F-001`). It resolves the current feature from
+  (`sdd/F-001`, `sdd/C-0`, `sdd/R-F-001`, `sdd/R-W1`). It resolves the current feature from
   `.specify/feature.json` (gitignored, so branches don't conflict on it).
 - Specify writes `spec.md` and `checklists/requirements.md` here, not a separate top-level
   `requirements.md`.
 
 ## What is and isn't verified
 
-Verified (43 checks in `tests/e2e.sh`, real `specify` engine, fake agent): constitution then
-roadmap then gate, features blocked until it closes, phase barrier, dependency scheduling,
+Verified (57 checks in `tests/e2e.sh` plus 24 in `tests/e2e-wave.sh`, which drives `sdd wave` under a real
+pseudo-terminal; real `specify` engine, fake agent): constitution then
+roadmap then gate, features blocked until it closes, waves in order, foundation-before-wave
+(including the foundation's forced manual gates), wave entry check (pass, fail, human sign-off),
+wave-boundary replan gating the next wave, dependency scheduling,
 worktree isolation, gate stop and resume, reject then revise then re-approve, checklist
 resolve, converge loop (implement ran twice, convergence tasks ticked), auto-approval policy,
 open checklist blocking auto-approval, verify then repair then re-verify, commit, merge,
