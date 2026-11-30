@@ -1,0 +1,27 @@
+schema_version: "1.0"
+workflow:
+  id: "sdd-revise"
+  name: "Apply reviewer feedback to a stage's artifacts"
+  version: "1.0.0"
+  description: >-
+    Run by `sdd advance` when a human rejects a gate with feedback. Edits the
+    existing artifacts in place (it does not regenerate them), then the driver
+    resumes the main run, which re-opens the same gate for another review.
+
+requires:
+  speckit_version: ">=0.12.0"
+
+inputs:
+  feature_id:    { type: string, required: true }
+  gate:          { type: string, required: true }
+  feedback_file: { type: string, required: true }
+  integration:   { type: string, default: "auto" }
+
+steps:
+  - id: apply
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    prompt: >-
+      Feature {{ inputs.feature_id }}. Gate under review: {{ inputs.gate }}.
+      Reviewer feedback is in {{ inputs.feedback_file }}.
+      Follow prompts/apply-feedback.md.

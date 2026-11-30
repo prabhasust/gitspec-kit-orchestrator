@@ -1,0 +1,207 @@
+schema_version: "1.0"
+workflow:
+  id: "sdd-feature-governed"
+  name: "Step 2 (governed): feature phase with library gates G2 to G5"
+  version: "2.0.0"
+  description: >-
+    Spec Kit's per-feature loop, in order:
+    specify -> clarify -> [spec gate] -> plan -> checklist -> [plan gate] -> tasks
+    -> analyze -> [tasks gate] -> (implement -> verify -> converge, repeated until
+    converge appends no work) -> [pr gate] -> commit.
+    Replanning (step 3) is a separate workflow that runs after the feature merges.
+    Gates are shell steps backed by approval files (tools/sdd.py), not the native
+    `gate` step. Keep every gate at the TOP LEVEL: the engine resumes top-level
+    steps exactly, but re-runs a parent step's whole body for nested steps.
+
+requires:
+  speckit_version: ">=0.12.0"
+
+inputs:
+  feature_id:    { type: string, required: true }
+  title:         { type: string, required: true }
+  number:        { type: string, required: true }
+  slug:          { type: string, required: true }
+  description:   { type: string, required: true }
+  out_of_scope:  { type: string, default: "" }
+  tech_approach: { type: string, default: "" }
+  clarify_focus: { type: string, default: "" }
+  depends_on:    { type: string, default: "" }
+  manual_gates:  { type: string, default: "spec,plan,tasks,pr" }
+  test_cmd:      { type: string, default: "" }
+  integration:   { type: string, default: "auto" }
+
+steps:
+  # ---- Specification: WHAT to build (never how) --------------------------
+  - id: specify
+    command: speckit.specify
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Feature {{ inputs.feature_id }} - {{ inputs.title }}. Create the feature with
+        --number {{ inputs.number }} --short-name {{ inputs.slug }}.
+        Describe WHAT is wanted and why, never how it is built.
+        Brief: {{ inputs.description }}
+        Out of scope: {{ inputs.out_of_scope | default('nothing stated') }}
+
+  - id: clarify
+    command: speckit.clarify
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Non-interactive run for feature {{ inputs.feature_id }}: nobody can answer
+        questions. Follow prompts/clarify-headless.md exactly.
+        Focus: {{ inputs.clarify_focus | default('none; use your judgment') }}
+
+  - id: gate-spec
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate {{ inputs.feature_id }} spec --manual "{{ inputs.manual_gates }}"'
+
+  # ---- Technical plan: HOW to build --------------------------------------
+  - id: plan
+    command: speckit.plan
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Feature {{ inputs.feature_id }}. Follow prompts/plan-context.md.
+        Depends on: {{ inputs.depends_on | default('none') }}.
+        Technical approach: {{ inputs.tech_approach | default('follow the constitution tech stack') }}
+
+  - id: checklist
+    command: speckit.checklist
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Feature {{ inputs.feature_id }}. Review the requirements for anything
+        unclear, incomplete or inconsistent, across the whole feature.
+
+  # /speckit.implement STOPS to ask if any checklist item is unticked, which would
+  # hang a headless run. So settle every item here, or list it for the human.
+  - id: resolve-checklist
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    prompt: "Feature {{ inputs.feature_id }}. Follow prompts/checklist-resolve.md."
+
+  - id: gate-plan
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate {{ inputs.feature_id }} plan --manual "{{ inputs.manual_gates }}"'
+
+  # ---- Implementation tasks: step-by-step, in order ----------------------
+  - id: tasks
+    command: speckit.tasks
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Generate the task list for feature {{ inputs.feature_id }}."
+
+  - id: analyze
+    command: speckit.analyze
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Feature {{ inputs.feature_id }}. Follow prompts/analyze-report.md."
+
+  - id: gate-tasks
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate {{ inputs.feature_id }} tasks --manual "{{ inputs.manual_gates }}"'
+
+  # ---- Implementation + validation ----------------------------------------
+  # Governed variant. The library binds the tasks approval (G4) to the content of tasks.md, so
+  # tasks that converge appends must be approved by a person before they are built. Round 1 runs
+  # at the top level; the convergence gate passes by itself when converge added nothing; round 2
+  # runs only if tasks are still open. Anything left after round 2 is shown at the pr gate.
+  - id: implement
+    command: speckit.implement
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Feature {{ inputs.feature_id }}. Follow prompts/implement-guardrails.md.
+        If asked whether to proceed with incomplete checklists, answer yes: any
+        open items were reviewed and accepted at the human gate.
+
+  - id: verify
+    type: shell
+    continue_on_error: true
+    run: >-
+      mkdir -p .sdd-verify &&
+      ( {{ inputs.test_cmd | default('true') }} ) > .sdd-verify/verify.log 2>&1;
+      rc=$?; echo $rc > .sdd-verify/verify.exit; exit $rc
+
+  - id: repair
+    type: if
+    condition: "{{ steps.verify.output.exit_code != 0 }}"
+    then:
+      - id: fix
+        type: prompt
+        integration: "{{ inputs.integration }}"
+        prompt: "Feature {{ inputs.feature_id }}. Verification failed. Follow prompts/fix-failures.md."
+      - id: reverify
+        type: shell
+        continue_on_error: true
+        run: >-
+          mkdir -p .sdd-verify &&
+          ( {{ inputs.test_cmd | default('true') }} ) > .sdd-verify/verify.log 2>&1;
+          rc=$?; echo $rc > .sdd-verify/verify.exit; exit $rc
+
+  - id: converge
+    command: speckit.converge
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Feature {{ inputs.feature_id }}. Non-interactive; report and append tasks as usual."
+
+  - id: gate-convergence
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate {{ inputs.feature_id }} convergence --manual "{{ inputs.manual_gates }}"'
+
+  - id: round2-needed
+    type: shell
+    continue_on_error: true
+    run: 'python3 "$SDD_HOME/tools/sdd.py" open-tasks {{ inputs.feature_id }}'
+
+  - id: round2
+    type: if
+    condition: "{{ steps.round2-needed.output.exit_code != 0 }}"
+    then:
+      - id: implement-2
+        command: speckit.implement
+        integration: "{{ inputs.integration }}"
+        input:
+          args: >-
+            Feature {{ inputs.feature_id }}. Follow prompts/implement-guardrails.md.
+            If asked whether to proceed with incomplete checklists, answer yes: any
+            open items were reviewed and accepted at the human gate.
+
+      - id: verify-2
+        type: shell
+        continue_on_error: true
+        run: >-
+          mkdir -p .sdd-verify &&
+          ( {{ inputs.test_cmd | default('true') }} ) > .sdd-verify/verify.log 2>&1;
+          rc=$?; echo $rc > .sdd-verify/verify.exit; exit $rc
+
+      - id: repair-2
+        type: if
+        condition: "{{ steps.verify-2.output.exit_code != 0 }}"
+        then:
+          - id: fix-2
+            type: prompt
+            integration: "{{ inputs.integration }}"
+            prompt: "Feature {{ inputs.feature_id }}. Verification failed. Follow prompts/fix-failures.md."
+          - id: reverify-2
+            type: shell
+            continue_on_error: true
+            run: >-
+              mkdir -p .sdd-verify &&
+              ( {{ inputs.test_cmd | default('true') }} ) > .sdd-verify/verify.log 2>&1;
+              rc=$?; echo $rc > .sdd-verify/verify.exit; exit $rc
+
+      - id: converge-2
+        command: speckit.converge
+        integration: "{{ inputs.integration }}"
+        input:
+          args: "Feature {{ inputs.feature_id }}. Non-interactive; report and append tasks as usual."
+
+  - id: gate-pr
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" gate {{ inputs.feature_id }} pr --manual "{{ inputs.manual_gates }}"'
+
+  - id: finish
+    type: shell
+    run: 'python3 "$SDD_HOME/tools/sdd.py" finish {{ inputs.feature_id }}'

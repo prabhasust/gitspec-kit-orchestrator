@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Stand-in for `copilot -p <prompt> [--agent speckit.<stage>] ...` used by tests/e2e.sh.
+# It produces the files each Spec Kit stage would, so the whole pipeline can run
+# deterministically and for free. Point Spec Kit at it with
+#   SPECKIT_INTEGRATION_COPILOT_EXECUTABLE=tests/fake-copilot
+# Knobs (env): FAKE_LOG                invocation log
+#              FAKE_BREAK_TESTS=1      implement leaves the code broken (repair step must fix it)
+#              FAKE_CONVERGE_GAP=1     first converge finds a gap and appends a Convergence phase
+#              FAKE_LEAVE_CHECKLIST=1  checklist resolution leaves one item for a human
+#              FAKE_AMEND=1            replanning amends the constitution
+set -euo pipefail
+prompt=""; agent=""
+while [ $# -gt 0 ]; do
+  case "$1" in -p) prompt="$2"; shift 2 ;; --agent) agent="$2"; shift 2 ;; *) shift ;; esac
+done
+echo "agent=${agent:-none} cwd=$(basename "$PWD") :: ${prompt:0:90}" >> "${FAKE_LOG:-/dev/null}"
+
+# Like real Spec Kit commands: the current feature comes from .specify/feature.json.
+fdir() { python3 -c 'import json; print(json.load(open(".specify/feature.json"))["feature_directory"])'; }
+CONST=.specify/memory/constitution.md
+# In a governed repository the agent writes a draft; a person's approval copies it into place.
+if [ -f governance/scripts/check_gate.py ]; then CONST=governance/packs/constitution/constitution.draft.md; fi
+
+case "$agent" in
+  speckit.constitution)
+    mkdir -p "$(dirname $CONST)"
+    case "$prompt" in
+      *Replanning*)
+        [ "${FAKE_AMEND:-0}" = "1" ] && printf '\n- Amendment: shared error type is mandatory (learned from replanning).\n' >> "$CONST" || true ;;
+      *) printf '# Project Constitution\n\n## Mission\nWhy this project exists.\n\n## Tech Stack\nPython.\n\n## Principles\n- Tests first.\n' > "$CONST" ;;
+    esac
+    ;;
+  speckit.specify)
+    num=$(sed -n 's/.*--number \([0-9]*\).*/\1/p' <<<"$prompt" | head -1)
+    slug=$(sed -n 's/.*--short-name \([a-z0-9-]*\).*/\1/p' <<<"$prompt" | head -1)
+    out=$(.specify/scripts/bash/create-new-feature.sh --json --number "$num" --short-name "$slug" "$prompt" 2>/dev/null | tail -1)
+    spec=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["SPEC_FILE"])' "$out")
+    printf '# Feature spec\n\nUsers can do the thing.\n\n[NEEDS CLARIFICATION: which identity provider?]\n' > "$spec"
+    mkdir -p "$(fdir)/checklists" && printf -- '- [x] CHK000 spec has no implementation details\n' > "$(fdir)/checklists/requirements.md"
+    ;;
+  speckit.clarify)
+    printf '## Q1 identity provider?\nRecommended default: Entra ID.\n' > "$(fdir)/clarifications-pending.md"
+    ;;
+  speckit.plan)
+    printf '# Plan\n\n## Cross-feature dependencies\nnone\n' > "$(fdir)/plan.md"
+    echo "# Data model" > "$(fdir)/data-model.md"
+    ;;
+  speckit.checklist)
+    mkdir -p "$(fdir)/checklists"
+    printf -- '- [ ] CHK001 Are error states specified?\n- [ ] CHK002 Is "fast" quantified?\n' > "$(fdir)/checklists/ux.md"
+    ;;
+  speckit.tasks)
+    printf '# Tasks\n- [ ] T001 create module\n- [ ] T002 add tests\n' > "$(fdir)/tasks.md"
+    ;;
+  speckit.analyze)
+    printf '# Analysis\n\n| ID | Severity | Summary |\n|----|----------|---------|\n| A1 | LOW | naming nit |\n\nCritical Issues Count: 0\n' > "$(fdir)/analysis.md"
+    ;;
+  speckit.implement)
+    mkdir -p src
+    if [ "${FAKE_BREAK_TESTS:-0}" = "1" ]; then echo broken > src/feature.txt; else echo ok > src/feature.txt; fi
+    sed -i.bak 's/- \[ \]/- [x]/' "$(fdir)/tasks.md" && rm -f "$(fdir)/tasks.md.bak"
+    ;;
+  speckit.converge)
+    # Real converge: appends "## Phase N: Convergence" when work remains, else leaves tasks.md untouched.
+    if [ "${FAKE_CONVERGE_GAP:-0}" = "1" ] && ! grep -q Convergence "$(fdir)/tasks.md"; then
+      printf '\n## Phase 2: Convergence\n- [ ] T003 handle the empty-input edge case per FR-002 (missing)\n' >> "$(fdir)/tasks.md"
+    fi
+    ;;
+  "")
+    # Prompt-only steps (no --agent): identify them by the prompt file they cite.
+    case "$prompt" in
+      *roadmap.md*)
+        mkdir -p docs
+        case "$prompt" in
+          *"CREATE mode"*) printf '# Roadmap\n\n## Phase P1\n- [ ] F-001 Sign in\n' > docs/roadmap.md ;;
+          *) printf -- '- [x] updated after a merged feature\n' >> docs/roadmap.md ;;
+        esac
+        ;;
+      *checklist-resolve.md*)
+        for f in "$(fdir)"/checklists/*.md; do
+          if [ "${FAKE_LEAVE_CHECKLIST:-0}" = "1" ] && [ "$(basename "$f")" = "ux.md" ]; then
+            sed -i.bak '1s/- \[ \]/- [x]/' "$f"; rm -f "$f.bak"
+            printf 'CHK002: is "fast" quantified? needs a product decision\n' > "$(fdir)/checklists/open-items.md"
+          else
+            sed -i.bak 's/- \[ \]/- [x]/' "$f"; rm -f "$f.bak"
+          fi
+        done
+        ;;
+      *apply-feedback.md*)
+        fb=$(sed -n 's/.*feedback is in \([^ ]*\)\. .*/\1/p' <<<"$prompt" | head -1)
+        case "$prompt" in
+          *"Gate under review: constitution"*|*"Gate under review: replan"*)
+            echo "Revised per reviewer: $(tr '\n' ' ' < "$fb" | cut -c1-60)" >> "$CONST" ;;
+          *)
+            sed -i.bak 's/\[NEEDS CLARIFICATION[^]]*\]/Decision: use Entra ID (per reviewer)./' "$(fdir)/spec.md" && rm -f "$(fdir)/spec.md.bak"
+            echo "applied: $(tr '\n' ' ' < "$fb" | cut -c1-80)" >> "$(fdir)/spec.md" ;;
+        esac
+        ;;
+      *fix-failures.md*)
+        echo ok > src/feature.txt
+        ;;
+    esac
+    ;;
+esac
+echo "[fake-copilot] done"
