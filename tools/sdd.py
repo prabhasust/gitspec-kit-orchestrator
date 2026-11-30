@@ -41,10 +41,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import sdd_governed as governed   # bridge to the governed SDD library's approval records
+
 ROOT = Path(os.environ.get("SDD_HOME") or Path(__file__).resolve().parent.parent).resolve()
 SDD = ROOT / ".sdd"
 MANIFEST = Path(os.environ.get("SDD_MANIFEST") or ROOT / "features.yml")
-GATES = ("constitution", "spec", "plan", "tasks", "pr", "replan")
+GATES = ("constitution", "spec", "plan", "tasks", "convergence", "pr", "replan")
 ALWAYS_MANUAL = {"constitution", "spec", "pr"}  # never auto-approved, whatever the risk tier
 EXIT_PENDING, EXIT_REJECTED = 10, 11
 CONST_ID = "C-0"
@@ -319,6 +321,7 @@ ARTIFACTS = {
     "spec": ["spec.md", "clarifications-pending.md", "checklists/requirements.md"],
     "plan": ["plan.md", "research.md", "data-model.md", "quickstart.md", "contracts", "checklists"],
     "tasks": ["tasks.md", "analysis.md"],
+    "convergence": ["tasks.md"],   # governed repositories only: tasks that converge appended
     "pr": ["tasks.md", "implementation-notes.md"],
 }
 
@@ -383,6 +386,12 @@ def build_pack(fid: str, gate: str, wt: Path, s: dict) -> tuple[str, list[str]]:
     if gate in ("constitution", "replan"):
         const_text = read(wt / CONSTITUTION)
         const_changed = changed(wt, base, CONSTITUTION)
+        is_governed = governed.enabled(wt)
+        if is_governed:
+            if const_changed:
+                blocking.append(f"the constitution was edited directly; in a governed repository the agent must write {governed.DRAFT} instead")
+            const_text = governed.draft_text(wt) or const_text
+            const_changed = governed.draft_differs(wt)
         if gate == "constitution":
             if not const_text or PLACEHOLDER.search(const_text):
                 blocking.append("constitution is missing or still has unfilled template placeholders")
@@ -393,9 +402,11 @@ def build_pack(fid: str, gate: str, wt: Path, s: dict) -> tuple[str, list[str]]:
                 blocking.append("the constitution was amended: a human must review the amendment")
             if not (wt / ROADMAP).is_file():
                 blocking.append(f"{ROADMAP} is missing")
+        const_diff = governed.draft_diff(wt) if is_governed else git("diff", base, "--", CONSTITUTION, cwd=wt, check=False).splitlines()
+        if is_governed and const_changed:
+            out += [f"Approving copies `{governed.DRAFT}` into `{CONSTITUTION}` and records gate G1.", ""]
         out += [f"## Constitution: {'CHANGED' if const_changed else 'unchanged'}", "```diff",
-                *(git("diff", base, "--", CONSTITUTION, cwd=wt, check=False).splitlines()[:120]
-                  if gate == "replan" else const_text.splitlines()[:120]), "```", "",
+                *(const_diff[:120] if gate == "replan" else const_text.splitlines()[:120]), "```", "",
                 f"## Roadmap (`{ROADMAP}`)", "```diff" if gate == "replan" else "```",
                 *(git("diff", base, "--", ROADMAP, cwd=wt, check=False).splitlines()[:80]
                   if gate == "replan" else read(wt / ROADMAP).splitlines()[:80]), "```", ""]
@@ -443,6 +454,12 @@ def build_pack(fid: str, gate: str, wt: Path, s: dict) -> tuple[str, list[str]]:
                 elif critical_count(analysis):
                     blocking.append(f"{critical_count(analysis)} CRITICAL finding(s) in analysis.md")
                 out += [f"## Tasks: {total} defined", ""]
+            elif gate == "convergence":
+                done, total = task_counts(tasks)
+                added = tasks[tasks.lower().find("convergence"):] if "convergence" in tasks.lower() else ""
+                blocking.append(f"converge appended tasks ({total - done} open): a person must approve them before they are built")
+                out += ["Approving re-records gate G4 for the changed tasks.md; one more implement round then runs.", "",
+                        "## Tasks appended by converge", "```", *added.splitlines()[:60], "```", ""]
             elif gate == "pr":
                 done, total = task_counts(tasks)
                 rounds = len(re.findall(r"^##\s+Phase\s+\d+:\s+Convergence", tasks, re.M | re.I))
@@ -468,6 +485,12 @@ def build_pack(fid: str, gate: str, wt: Path, s: dict) -> tuple[str, list[str]]:
 def cmd_gate(a) -> int:
     fid, gate, wt = a.id, a.gate, Path.cwd()
     s = load_state(fid)
+    if gate == "convergence":
+        fd = feature_dir(wt, s.get("number"))
+        done, total = task_counts(read(fd / "tasks.md")) if fd else (0, 0)
+        if total and done == total:
+            print("convergence gate: converge appended no tasks; nothing to approve")
+            return 0
     d = decision(fid, gate)
     if d and d.get("decision") == "approved":
         print(f"{gate} gate approved by {d.get('by')}")
@@ -480,6 +503,8 @@ def cmd_gate(a) -> int:
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / f"{gate}.md").write_text(pack)
     manual = {g.strip() for g in a.manual.split(",") if g.strip()} | ALWAYS_MANUAL
+    if governed.enabled(wt):
+        manual |= set(GATES) - {"replan"}   # replan stays automatic only when no amendment is proposed
     if gate not in manual and not blocking:
         jwrite(SDD / "approvals" / fid / f"{gate}.json",
                {"decision": "approved", "by": "auto-policy", "at": now(), "comment": "no blocking checks"})
@@ -556,7 +581,8 @@ def start_one(fid: str, defaults: dict, feats: dict) -> str:
     if status != "ready":
         return f"{fid}: skipped ({status} {detail})".strip()
     flat = lambda t: " ".join(str(t or "").split())
-    launch(fid, "sdd-feature.yml", {
+    # A governed repository uses the variant with a human gate on tasks that converge appends.
+    launch(fid, "sdd-feature-governed.yml" if governed.enabled(ROOT) else "sdd-feature.yml", {
         "feature_id": fid, "title": f["title"], "number": str(f["number"]), "slug": f["slug"],
         "description": flat(f["description"]), "out_of_scope": flat(f.get("out_of_scope")),
         "tech_approach": flat(f.get("tech_approach")), "clarify_focus": flat(f.get("clarify_focus")),
@@ -754,6 +780,11 @@ def cmd_constitution(a) -> int:
     proj = _CTX["project"]
     if not (proj.get("mission") or "").strip():
         die("features.yml needs project.mission (and ideally tech_stack, standards) first")
+    if governed.enabled(ROOT):
+        problem = governed.baseline_problem(ROOT, sys.executable)
+        if problem:
+            die("this repository is governed: the baseline (gate G0) must be approved and committed before the "
+                "constitution.\n" + problem)
     prompt = (
         "Create the project constitution.\n"
         f"MISSION (why this project exists):\n{proj.get('mission', '').strip()}\n\n"
@@ -855,6 +886,18 @@ def cmd_approve(a) -> int:
     if n and not a.allow_open:
         die(f"spec still has {n} open [NEEDS CLARIFICATION] marker(s). Resolve them via "
             f"`sdd reject {a.id} spec -m ...`, or accept them explicitly with --allow-open.")
+    s = load_state(a.id)
+    wt = Path(s.get("worktree", ""))
+    if governed.enabled(wt):
+        try:
+            record = governed.record_approval(gate, wt, feature_dir(wt, s.get("number")), a.by, getattr(a, "name", None),
+                                              getattr(a, "role", None), a.comment or "")
+        except governed.Problem as e:
+            die(str(e))
+        if record:
+            print(f"recorded {record.relative_to(wt)} (bound to the approved files by SHA-256)")
+            audit("library_record", a.id, gate=gate, record=str(record.relative_to(wt)))
+        a.by = a.by or os.environ.get("SDD_APPROVER_GITHUB")
     jwrite(SDD / "approvals" / a.id / f"{gate}.json",
            {"decision": "approved", "by": a.by or os.environ.get("USER", "reviewer"), "at": now(),
             "comment": a.comment or ""})
@@ -1221,7 +1264,10 @@ def main() -> int:
     p.add_argument("id"); p.add_argument("gate", nargs="?")
     p = add("approve", cmd_approve, "approve a pending gate")
     p.add_argument("id"); p.add_argument("gate", nargs="?")
-    p.add_argument("--by"); p.add_argument("-m", "--comment")
+    p.add_argument("--by", help="your GitHub login (required in a governed repository)")
+    p.add_argument("--name", help="your full name, for the approval record (default: git user.name)")
+    p.add_argument("--role", help="your role, for the approval record (default: the role the gate expects)")
+    p.add_argument("-m", "--comment")
     p.add_argument("--allow-open", action="store_true", help="accept open clarification markers")
     p = add("reject", cmd_reject, "reject a pending gate with feedback for the agent")
     p.add_argument("id"); p.add_argument("gate", nargs="?")

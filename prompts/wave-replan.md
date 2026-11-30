@@ -26,3 +26,11 @@ Update `docs/roadmap.md` following `prompts/roadmap.md` (UPDATE mode), and add a
 
 Mark everything `(proposed)`. Do not edit `features.yml`: a human decides what becomes the next
 foundation. Do not touch any feature's `specs/` directory.
+
+## Governed repositories
+
+If `governance/scripts/check_gate.py` exists in this repository, it is governed and you must
+**not** edit `.specify/memory/constitution.md`. Write the complete proposed constitution to
+`governance/packs/constitution/constitution.draft.md` instead, and the reasons for each change
+to `governance/packs/constitution/amendment-notes.md`. A person's approval copies the draft
+into place. If nothing should change, leave the draft exactly as it is.

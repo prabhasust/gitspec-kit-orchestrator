@@ -18,6 +18,8 @@ echo "agent=${agent:-none} cwd=$(basename "$PWD") :: ${prompt:0:90}" >> "${FAKE_
 # Like real Spec Kit commands: the current feature comes from .specify/feature.json.
 fdir() { python3 -c 'import json; print(json.load(open(".specify/feature.json"))["feature_directory"])'; }
 CONST=.specify/memory/constitution.md
+# In a governed repository the agent writes a draft; a person's approval copies it into place.
+if [ -f governance/scripts/check_gate.py ]; then CONST=governance/packs/constitution/constitution.draft.md; fi
 
 case "$agent" in
   speckit.constitution)

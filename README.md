@@ -113,6 +113,37 @@ so you can review many features at once and `advance` runs the agent stages unat
   unticked tasks, failed verification, an amended constitution.
 - Everything is in `.sdd/audit.jsonl`.
 
+## Governed repositories (the governed SDD library)
+
+When the product repository has the governed SDD library installed, the driver detects it
+(`governance/scripts/check_gate.py` exists) and changes its behaviour as below.
+`tools/sdd_governed.py` holds all of it.
+
+| In a governed repository | Why |
+|---|---|
+| Approving a gate also writes the library's approval record, `governance/approvals/<scope>/G#.yaml`, bound to the SHA-256 of the approved files. constitution = G1, spec = G2, plan = G3, tasks = G4, pr = G5 | The library's preset makes each `/speckit.*` command check its gate first. Without the record the next stage stops |
+| An approval needs a person's GitHub login: `--by <login>` or `SDD_APPROVER_GITHUB` (and `--name` or `SDD_APPROVER_NAME`). Bot and agent accounts are refused | The record names the approver; CI rejects a record signed by the pull request's author or a bot |
+| No gate is auto-approved, whatever `gate_policy` says. A replan with no proposed amendment still closes by itself | The library requires a person at every gate |
+| Agents never edit `.specify/memory/constitution.md`. They write `governance/packs/constitution/constitution.draft.md`; approving the constitution or replan gate copies the draft into place and re-records G1 | The constitution is a human-owned file |
+| The constitution step refuses to start until the baseline is approved (G0) | G0 comes before G1 |
+| Features run `workflows/sdd-feature-governed.yml`: one implement round, then a **convergence gate** if converge appended tasks, then at most one more round | G4 is bound to the content of `tasks.md`; appended tasks need a person before they are built |
+
+Set a product repository up with:
+
+```bash
+python3 tools/setup_product_repo.py --target <product repo> --library <library folder> --specs <specs folder>
+```
+
+It installs the library, Spec Kit, the preset and gate extension and this driver, and prepares the
+baseline manifest. It commits and approves nothing. Gates G0, G6 (acceptance) and G7 (release) stay
+outside the driver: people record them by hand with the library's templates.
+
+The library's shell guard blocks an agent from running the driver's decision commands, so run the
+driver from your own terminal, not from inside an agent session.
+
+`tests/e2e-governed.sh` (36 checks) proves the bridge with the fake agent and the library's own
+gate checker. **Not verified:** a real agent reading the governed preset. Pilot one feature first.
+
 ## Behaviours of the real commands that shaped the workflows
 
 - `/speckit.clarify` is interactive, which cannot work headless. `prompts/clarify-headless.md`

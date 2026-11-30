@@ -25,3 +25,11 @@ Rules:
    checklists or tasks that already exist. List those in `review/impact.md`
    (feature gates only).
 4. Do not commit or push. Finish with a bullet list of what changed.
+
+## Governed repositories
+
+If `governance/scripts/check_gate.py` exists in this repository, it is governed and you must
+**not** edit `.specify/memory/constitution.md`. Write the complete proposed constitution to
+`governance/packs/constitution/constitution.draft.md` instead, and the reasons for each change
+to `governance/packs/constitution/amendment-notes.md`. A person's approval copies the draft
+into place. If nothing should change, leave the draft exactly as it is.
