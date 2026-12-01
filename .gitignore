@@ -218,3 +218,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Driver runtime state (approvals/ and audit.jsonl ARE tracked: they are the decision record)
+.sdd/worktrees/
+.sdd/logs/
+.sdd/state/
+.sdd/review/
+# Spec Kit workflow run state, and its per-worktree "current feature" pointer
+# (committing the pointer would make every feature branch conflict on it at merge)
+.specify/workflows/runs/
+.specify/feature.json
+# Per-run verification output
+.sdd-verify/
