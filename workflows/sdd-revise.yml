@@ -1,0 +1,35 @@
+schema_version: "1.0"
+workflow:
+  id: "sdd-revise"
+  name: "Apply reviewer feedback to a stage's artifacts"
+  version: "1.0.0"
+  description: >-
+    Run by `sdd advance` when a human rejects a gate with feedback. Edits the
+    existing artifacts in place (it does not regenerate them), then the driver
+    resumes the main run, which re-opens the same gate for another review.
+
+requires:
+  speckit_version: ">=0.12.0"
+
+inputs:
+  feature_id:    { type: string, required: true }
+  gate:          { type: string, required: true }
+  feedback_file: { type: string, required: true }
+  integration:   { type: string, default: "auto" }
+
+steps:
+  - id: apply
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    prompt: >-
+      Feature {{ inputs.feature_id }}. Gate under review: {{ inputs.gate }}.
+      Reviewer feedback is in {{ inputs.feedback_file }}.
+      Follow prompts/apply-feedback.md (in the repository root, not under governance/).
+      Then run the list for this gate's stage in prompts/author-self-check.md (same folder)
+      and fix what it finds, so the next review has nothing left to raise.
+
+  # The artifacts just changed, so the earlier independent review no longer describes them.
+  - id: review-again
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    prompt: "Independent review for the {{ inputs.gate }} gate of feature {{ inputs.feature_id }}. Follow prompts/independent-review.md (in the repository root, not under governance/)."
